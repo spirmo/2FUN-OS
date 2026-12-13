@@ -94,17 +94,17 @@ Drik (دریک) «واحد ارزش مرجع کلان» است
 
     2 ΣSHIR = 1 2FUNC
 
-    2,000,000,000 2FUNC = 1 Drik
+    2,000,000 2FUNC = 1 Drik
 
 نتایج:
 
     1 Drika = 4 POINT
 
-    1 Drik = 10,000,000,000,000 Drika
+    1 Drik = 10,000,000,000 Drika
 
-    1 Drik = 40,000,000,000,000 POINT
+    1 Drik = 40,000,000,000 POINT
 
-    1 Drik = 2,000,000,000 2FUNC
+    1 Drik = 2,000,000 2FUNC
 
 ---
 

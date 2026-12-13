@@ -20,3 +20,4 @@ EV-0017    Event Bus Snapshot Listener Architecture    Pending    After KCE Stab
 EV-0018    2DI Diagnostic Infrastructure (2FUN Diagnostic & Recovery Infrastructure)    Pending    After MVP Stabilization
 EV-0019    Offline Store & Synchronization Architecture    Planned    Future Offline Development
 EV-0020    Universal Integrity & Hash Layer    Planned    After Functional Migration Completion
+EV-0021    Drika Economic Valuation & Price Convergence    Planned    After Tufan C Release

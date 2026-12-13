@@ -1,11 +1,13 @@
-"""Read validated daily POINT earnings from the central UVI ledger."""
+
+"""Read validated daily POINT earnings through the Native Ledger API."""
+
 import json
-import sqlite3
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
 from db.database import DB_PATH
+from platform_core.native_ledger.engine import NativeLedgerEngine
 
 
 def validated_daily_points(
@@ -15,66 +17,66 @@ def validated_daily_points(
     connection=None,
 ) -> Decimal:
     """Return validated POINT earnings for one UTC day; fail closed."""
-    if not user_id:
+    if not isinstance(user_id, str) or not user_id.strip():
         raise ValueError("user_id is required")
 
+    if connection is not None:
+        raise ValueError(
+            "Direct database connections are unsupported; use db_path"
+        )
+
     path = str(Path(db_path) if db_path is not None else DB_PATH)
+
     start = datetime.combine(
         operational_date, time.min, tzinfo=timezone.utc
     ).isoformat()
     end = datetime.combine(
-        operational_date + timedelta(days=1), time.min, tzinfo=timezone.utc
+        operational_date + timedelta(days=1),
+        time.min,
+        tzinfo=timezone.utc,
     ).isoformat()
 
-    if connection is not None:
-        rows = connection.execute(
-            """
-            SELECT transaction_id, amount, metadata_json
-            FROM uvi_ledger_entries
-            WHERE user_id = ?
-              AND currency = 'POINT'
-              AND transaction_type = 'EARN'
-              AND timestamp >= ?
-              AND timestamp < ?
-            ORDER BY timestamp, transaction_id
-            """,
-            (str(user_id), start, end),
-        ).fetchall()
-    else:
-        with sqlite3.connect(path, timeout=30) as read_connection:
-            rows = read_connection.execute(
-                """
-                SELECT transaction_id, amount, metadata_json
-                FROM uvi_ledger_entries
-                WHERE user_id = ?
-                  AND currency = 'POINT'
-                  AND transaction_type = 'EARN'
-                  AND timestamp >= ?
-                  AND timestamp < ?
-                ORDER BY timestamp, transaction_id
-                """,
-                (str(user_id), start, end),
-            ).fetchall()
+    engine = NativeLedgerEngine.for_database_path(path)
 
-    total = Decimal("0")
-    seen = set()
+    try:
+        with engine.transaction(immediate=False) as ledger_transaction:
+            records = ledger_transaction.list_activity_records(user_id)
 
-    for transaction_id, amount, metadata_json in rows:
-        if transaction_id in seen:
-            continue
-        seen.add(transaction_id)
+        total = Decimal("0")
+        seen = set()
 
-        metadata = json.loads(metadata_json or "{}")
-        if metadata.get("value_flow") != "POINT_TO_2FUNC":
-            continue
-        if metadata.get("activity_validated") is not True:
-            continue
-        if metadata.get("fraud_invalidated") is True:
-            continue
+        for record in sorted(
+            records,
+            key=lambda item: (item.timestamp, item.transaction_id),
+        ):
+            if record.transaction_id in seen:
+                continue
+            seen.add(record.transaction_id)
 
-        value = Decimal(amount)
-        if not value.is_finite() or value < 0:
-            raise ValueError("Invalid POINT amount in UVI ledger")
-        total += value
+            if record.currency != "POINT":
+                continue
+            if record.transaction_type != "EARN":
+                continue
+            if not start <= record.timestamp < end:
+                continue
 
-    return total
+            metadata = json.loads(record.metadata_json or "{}")
+
+            if metadata.get("value_flow") != "POINT_TO_2FUNC":
+                continue
+            if metadata.get("activity_validated") is not True:
+                continue
+            if metadata.get("fraud_invalidated") is True:
+                continue
+
+            value = Decimal(record.amount)
+
+            if not value.is_finite() or value < 0:
+                raise ValueError("Invalid POINT amount in Native Ledger")
+
+            total += value
+
+        return total
+
+    finally:
+        engine.close()

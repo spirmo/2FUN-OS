@@ -15,6 +15,12 @@ STATE_FILE = ROOT / "WORKFLOW_STATE.json"
 HISTORY_FILE = ROOT / "WORKFLOW_HISTORY.jsonl"
 CATALOG_FILE = ROOT / "MISSION_CATALOG.json"
 
+AD001_SCOPE_FIELDS = (
+    "id", "title", "description", "stage_id",
+    "priority", "depends_on", "required",
+)
+AD001_REMEDIATION_ID = "NATIVE_LEDGER_AD001"
+
 
 def load_state():
     with STATE_FILE.open(encoding="utf-8") as file:
@@ -86,6 +92,67 @@ def verify():
     if mission.get("status") != "ACTIVE":
         errors.append("Active mission status is not ACTIVE.")
 
+    catalog_stages = (
+        catalog_active.get("stages", [])
+        if isinstance(catalog_active, dict) else []
+    )
+    current_stage_id = mission.get("current_stage")
+    current_matches = [
+        item for item in catalog_stages
+        if isinstance(item, dict) and item.get("id") == current_stage_id
+    ]
+    active_stage_ids = [
+        item.get("id") for item in catalog_stages
+        if isinstance(item, dict) and item.get("status") == "ACTIVE"
+    ]
+    if len(current_matches) != 1 or current_matches[0].get("status") != "ACTIVE":
+        errors.append("Workflow current stage is missing, ambiguous, or not ACTIVE.")
+    if active_stage_ids != [current_stage_id]:
+        errors.append("Workflow catalog must have exactly one ACTIVE stage matching current stage.")
+
+    technical_plan = (
+        catalog_active.get("technical_stage_plan")
+        if isinstance(catalog_active, dict) else None
+    )
+    if isinstance(technical_plan, dict) and technical_plan.get("status") == "APPROVED":
+        try:
+            plan_stages = _validate_technical_stage_plan(
+                technical_plan.get("stages")
+            )
+        except ValueError as exc:
+            errors.append(f"Approved technical plan is invalid: {exc}")
+        else:
+            for plan_stage in plan_stages:
+                stage_id = plan_stage["id"]
+                matches = [
+                    item for item in catalog_stages
+                    if isinstance(item, dict) and item.get("id") == stage_id
+                ]
+                if len(matches) != 1:
+                    errors.append(
+                        f"Approved technical plan stage is missing or ambiguous: {stage_id}"
+                    )
+                elif matches[0].get("status") != next(
+                    (
+                        item.get("status")
+                        for item in technical_plan["stages"]
+                        if isinstance(item, dict) and item.get("id") == stage_id
+                    ),
+                    None,
+                ):
+                    errors.append(
+                        f"Technical plan stage status mismatch: {stage_id}"
+                    )
+
+    action = state.get("next_action")
+    expected_action_id = (
+        "BUILD_EVIDENCE_BASED_TECHNICAL_STAGE_PLAN"
+        if current_stage_id == "MISSION_TECHNICAL_PLAN"
+        else current_stage_id
+    )
+    if not isinstance(action, dict) or action.get("id") != expected_action_id:
+        errors.append("Next action does not match the current workflow stage.")
+
     if mission.get("closure_approved") is not False:
         errors.append("Unexpected mission closure approval state.")
 
@@ -95,6 +162,11 @@ def verify():
         for event in events
     ):
         errors.append("Mission baseline approval event is missing.")
+
+    try:
+        _validate_ad001_scope_freeze(events, mission.get("id"))
+    except ValueError as exc:
+        errors.append(f"AD001 scope freeze invalid: {exc}")
 
     if not MISSION_FILE.read_text(encoding="utf-8").strip():
         errors.append("Mission document is empty.")
@@ -330,6 +402,186 @@ def command_record_stage_evidence(args):
 
 
 
+
+def _validate_technical_stage_plan(stages):
+    if not isinstance(stages, list) or len(stages) != 6:
+        raise ValueError("Technical plan must contain exactly six stages.")
+
+    normalized = []
+    seen_ids = set()
+
+    for index, item in enumerate(stages):
+        if not isinstance(item, dict):
+            raise ValueError(f"Stage {index + 1} must be an object.")
+
+        stage_id = item.get("id")
+        title = item.get("title")
+        description = item.get("description")
+        dependencies = item.get("depends_on")
+        acceptance = item.get("acceptance")
+
+        if not isinstance(stage_id, str) or not stage_id.strip():
+            raise ValueError(f"Stage {index + 1} has an invalid id.")
+
+        if stage_id in seen_ids:
+            raise ValueError(f"Duplicate technical stage id: {stage_id}")
+
+        if not isinstance(title, str) or not title.strip():
+            raise ValueError(f"Stage {stage_id} has no title.")
+
+        if not isinstance(description, str) or not description.strip():
+            raise ValueError(f"Stage {stage_id} has no description.")
+
+        if (
+            not isinstance(dependencies, list)
+            or any(not isinstance(dep, str) or not dep.strip()
+                   for dep in dependencies)
+            or len(dependencies) != len(set(dependencies))
+            or any(dep not in seen_ids for dep in dependencies)
+        ):
+            raise ValueError(
+                f"Stage {stage_id} dependencies must refer to earlier stages."
+            )
+
+        if (
+            not isinstance(acceptance, list)
+            or not acceptance
+            or any(not isinstance(x, str) or not x.strip() for x in acceptance)
+        ):
+            raise ValueError(f"Stage {stage_id} has invalid acceptance criteria.")
+
+        normalized.append({
+            "id": stage_id.strip(),
+            "title": title.strip(),
+            "description": description.strip(),
+            "depends_on": list(dependencies),
+            "acceptance": [x.strip() for x in acceptance],
+        })
+        seen_ids.add(stage_id)
+
+    return normalized
+
+
+def command_record_technical_plan(args):
+    errors, state, events = verify()
+    if errors or state is None:
+        print("TECHNICAL PLAN: BLOCKED")
+        for error in errors:
+            print("ERROR:", error)
+        return 1
+
+    active = state.get("active_mission", {})
+    mission_id = active.get("id")
+
+    if active.get("current_stage") != "MISSION_TECHNICAL_PLAN":
+        print("TECHNICAL PLAN: MISSION_TECHNICAL_PLAN is not active")
+        return 1
+
+    try:
+        plan = _validate_technical_stage_plan(json.loads(args.plan))
+
+        catalog = load_catalog()
+        matches = [
+            item for item in catalog.get("missions", [])
+            if isinstance(item, dict)
+            and str(item.get("id")) == str(mission_id)
+        ]
+        if len(matches) != 1:
+            print("TECHNICAL PLAN: active mission missing or ambiguous")
+            return 1
+
+        catalog_mission = matches[0]
+        current_stages = catalog_mission.get("stages")
+        if not isinstance(current_stages, list):
+            print("TECHNICAL PLAN: invalid mission stages")
+            return 1
+
+        current_matches = [
+            item for item in current_stages
+            if isinstance(item, dict)
+            and item.get("id") == "MISSION_TECHNICAL_PLAN"
+        ]
+        if (
+            len(current_matches) != 1
+            or current_matches[0].get("status") != "ACTIVE"
+        ):
+            print("TECHNICAL PLAN: target stage is not active")
+            return 1
+
+        existing_ids = {
+            item.get("id")
+            for item in current_stages
+            if isinstance(item, dict)
+        }
+        if any(item["id"] in existing_ids for item in plan):
+            print("TECHNICAL PLAN: technical stage id conflicts with mission stages")
+            return 1
+
+        existing_plan = catalog_mission.get("technical_stage_plan")
+        if (
+            not isinstance(existing_plan, dict)
+            or existing_plan.get("status") != "PENDING_APPROVAL"
+            or existing_plan.get("stages") != []
+        ):
+            print("TECHNICAL PLAN: plan is already populated or unavailable")
+            return 1
+
+        if any(
+            isinstance(event, dict)
+            and event.get("event") == "WORKFLOW_TECHNICAL_PLAN_RECORDED"
+            and str(event.get("mission_id")) == str(mission_id)
+            for event in events
+        ):
+            print("TECHNICAL PLAN: a plan has already been recorded")
+            return 1
+
+        original_history = HISTORY_FILE.read_bytes()
+        if original_history and not original_history.endswith(b"\n"):
+            print("TECHNICAL PLAN: history has an incomplete final line")
+            return 1
+
+        updated_catalog = json.loads(json.dumps(catalog))
+        updated_mission = next(
+            item for item in updated_catalog["missions"]
+            if str(item.get("id")) == str(mission_id)
+        )
+        updated_mission["technical_stage_plan"] = {
+            "status": "PENDING_APPROVAL",
+            "stages": plan,
+        }
+
+        event = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "event": "WORKFLOW_TECHNICAL_PLAN_RECORDED",
+            "mission_id": mission_id,
+            "stage_id": "MISSION_TECHNICAL_PLAN",
+            "stage_ids": [item["id"] for item in plan],
+            "plan_status": "PENDING_APPROVAL",
+        }
+
+        updated_history = original_history + (
+            json.dumps(event, ensure_ascii=False) + "\n"
+        ).encode("utf-8")
+
+        _write_files_transactionally({
+            HISTORY_FILE: updated_history,
+            CATALOG_FILE: (
+                json.dumps(updated_catalog, ensure_ascii=False, indent=2) + "\n"
+            ).encode("utf-8"),
+        })
+
+    except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
+        print(f"TECHNICAL PLAN FAILED: {exc}")
+        return 1
+
+    print("TECHNICAL PLAN: SUCCESS")
+    print("MISSION:", mission_id)
+    print("STAGES RECORDED:", len(plan))
+    print("STATUS: PENDING_APPROVAL")
+    return 0
+
+
+
 def command_accept_stage(args):
     errors, state, events = verify()
     if errors or state is None:
@@ -376,19 +628,63 @@ def command_accept_stage(args):
 
     index = indexes[0]
     stage = stages[index]
-    if stage.get("status") != "ACTIVE" or index + 1 >= len(stages):
-        print("STAGE ACCEPTANCE: stage inactive or has no successor")
+
+    if stage.get("status") != "ACTIVE":
+        print("STAGE ACCEPTANCE: stage is inactive")
         return 1
 
-    next_stage = stages[index + 1]
-    if (
-        not isinstance(next_stage, dict)
-        or next_stage.get("status") != "PENDING"
-        or not isinstance(next_stage.get("id"), str)
-        or not next_stage["id"].strip()
-    ):
-        print("STAGE ACCEPTANCE: next stage is not pending")
+    terminal_plan_stage = (
+        index == len(stages) - 1
+        and stage_id == "MISSION_TECHNICAL_PLAN"
+    )
+
+    if index + 1 >= len(stages) and not terminal_plan_stage:
+        print("STAGE ACCEPTANCE: stage has no successor")
         return 1
+
+    plan_stages = None
+
+    if not terminal_plan_stage:
+        next_stage = stages[index + 1]
+        if (
+            not isinstance(next_stage, dict)
+            or next_stage.get("status") != "PENDING"
+            or not isinstance(next_stage.get("id"), str)
+            or not next_stage["id"].strip()
+        ):
+            print("STAGE ACCEPTANCE: next stage is not pending")
+            return 1
+    else:
+        technical_plan = matches[0].get("technical_stage_plan")
+        if (
+            not isinstance(technical_plan, dict)
+            or technical_plan.get("status") != "PENDING_APPROVAL"
+        ):
+            print("STAGE ACCEPTANCE: pending technical plan is required")
+            return 1
+
+        try:
+            plan_stages = _validate_technical_stage_plan(
+                technical_plan.get("stages")
+            )
+        except ValueError as exc:
+            print(f"STAGE ACCEPTANCE: invalid technical plan: {exc}")
+            return 1
+
+        recorded_plan_events = [
+            event for event in events
+            if isinstance(event, dict)
+            and event.get("event") == "WORKFLOW_TECHNICAL_PLAN_RECORDED"
+            and str(event.get("mission_id")) == str(mission_id)
+            and event.get("stage_id") == stage_id
+        ]
+        if (
+            len(recorded_plan_events) != 1
+            or recorded_plan_events[0].get("stage_ids")
+            != [item["id"] for item in plan_stages]
+        ):
+            print("STAGE ACCEPTANCE: matching recorded plan event is required")
+            return 1
 
     criteria = stage.get("acceptance")
     if (
@@ -405,6 +701,7 @@ def command_accept_stage(args):
         and str(event.get("mission_id")) == str(mission_id)
         and event.get("stage_id") == stage_id
     ]
+
     if any(
         event.get("event") == "WORKFLOW_STAGE_ACCEPTED"
         for event in relevant
@@ -436,6 +733,20 @@ def command_accept_stage(args):
         print("STAGE ACCEPTANCE: evidence is incomplete or invalid")
         return 1
 
+    # Required remediation items must be closed before stage acceptance.
+    remediation_records = _remediation_records(events, mission_id)
+    blockers = [
+        item for item in remediation_records.values()
+        if item.get("stage_id") == stage_id
+        and item.get("required", True) is True
+        and item.get("status") != "CLOSED"
+    ]
+    if blockers:
+        print("STAGE ACCEPTANCE: required remediation items remain open")
+        for item in blockers:
+            print("BLOCKER:", item.get("id"), "|", item.get("status"))
+        return 1
+
     try:
         original_history = HISTORY_FILE.read_bytes()
         if original_history and not original_history.endswith(b"\n"):
@@ -450,21 +761,68 @@ def command_accept_stage(args):
         )
         updated_stages = updated_mission["stages"]
         updated_stages[index]["status"] = "COMPLETED"
-        updated_stages[index + 1]["status"] = "ACTIVE"
 
-        next_stage_id = updated_stages[index + 1]["id"]
+        if terminal_plan_stage:
+            activated_plan = []
+            for plan_index, item in enumerate(plan_stages):
+                stage_item = dict(item)
+                stage_item["status"] = (
+                    "ACTIVE" if plan_index == 0 else "PENDING"
+                )
+                activated_plan.append(stage_item)
+
+            updated_mission["technical_stage_plan"] = {
+                "status": "APPROVED",
+                "stages": activated_plan,
+            }
+            updated_stages.extend(json.loads(json.dumps(activated_plan)))
+
+            next_stage_id = activated_plan[0]["id"]
+            next_action_id = next_stage_id
+            next_action_description = activated_plan[0]["description"]
+        else:
+            updated_stages[index + 1]["status"] = "ACTIVE"
+            next_stage = updated_stages[index + 1]
+            next_stage_id = next_stage["id"]
+            if next_stage_id == "MISSION_TECHNICAL_PLAN":
+                next_action_id = "BUILD_EVIDENCE_BASED_TECHNICAL_STAGE_PLAN"
+                next_action_description = (
+                    "Distinguish completed and unfinished 2FUNC work using "
+                    "actual evidence, then define remaining stages and dependencies"
+                )
+            else:
+                next_action_id = next_stage_id
+                next_action_description = (
+                    next_stage.get("description")
+                    or next_stage.get("title")
+                    or next_stage_id
+                )
+
+        if not terminal_plan_stage:
+            technical_plan = updated_mission.get("technical_stage_plan")
+            if (
+                isinstance(technical_plan, dict)
+                and technical_plan.get("status") == "APPROVED"
+                and isinstance(technical_plan.get("stages"), list)
+            ):
+                for plan_stage in technical_plan["stages"]:
+                    if not isinstance(plan_stage, dict):
+                        continue
+                    if plan_stage.get("id") == stage_id:
+                        plan_stage["status"] = "COMPLETED"
+                    elif plan_stage.get("id") == next_stage_id:
+                        plan_stage["status"] = "ACTIVE"
+
         updated_state["active_mission"]["current_stage"] = next_stage_id
         updated_state["next_action"] = {
-            "id": "BUILD_EVIDENCE_BASED_TECHNICAL_STAGE_PLAN",
-            "description": (
-                "Distinguish completed and unfinished 2FUNC work using "
-                "actual evidence, then define remaining stages and dependencies"
-            ),
+            "id": next_action_id,
+            "description": next_action_description,
             "status": "IN_PROGRESS",
         }
 
-        event = {
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+        timestamp = datetime.now(timezone.utc).isoformat()
+        history_events = [{
+            "timestamp": timestamp,
             "event": "WORKFLOW_STAGE_ACCEPTED",
             "mission_id": mission_id,
             "stage_id": stage_id,
@@ -472,22 +830,35 @@ def command_accept_stage(args):
             "stage_status": "COMPLETED",
             "approval": "USER_EXPLICIT_APPROVAL",
             "approval_text": approval.strip(),
-        }
-        updated_history = original_history + (
+        }]
+
+        if terminal_plan_stage:
+            history_events.append({
+                "timestamp": timestamp,
+                "event": "WORKFLOW_TECHNICAL_PLAN_APPROVED",
+                "mission_id": mission_id,
+                "stage_id": stage_id,
+                "stage_ids": [item["id"] for item in plan_stages],
+                "plan_status": "APPROVED",
+                "approval": "USER_EXPLICIT_APPROVAL",
+                "approval_text": approval.strip(),
+            })
+
+        updated_history = original_history + "".join(
             json.dumps(event, ensure_ascii=False) + "\n"
+            for event in history_events
         ).encode("utf-8")
 
         _write_files_transactionally({
             HISTORY_FILE: updated_history,
             CATALOG_FILE: (
-                json.dumps(updated_catalog, ensure_ascii=False, indent=2)
-                + "\n"
+                json.dumps(updated_catalog, ensure_ascii=False, indent=2) + "\n"
             ).encode("utf-8"),
             STATE_FILE: (
-                json.dumps(updated_state, ensure_ascii=False, indent=2)
-                + "\n"
+                json.dumps(updated_state, ensure_ascii=False, indent=2) + "\n"
             ).encode("utf-8"),
         })
+
     except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
         print(f"STAGE ACCEPTANCE FAILED: {exc}")
         return 1
@@ -497,8 +868,384 @@ def command_accept_stage(args):
     print("COMPLETED STAGE:", stage_id)
     print("ACTIVE STAGE:", next_stage_id)
     print("APPROVAL: USER_EXPLICIT_APPROVAL")
+    if terminal_plan_stage:
+        print("TECHNICAL PLAN: APPROVED")
+        print("TECHNICAL STAGES ACTIVATED:", len(plan_stages))
     return 0
 
+
+
+def _remediation_records(events, mission_id=None):
+    records = {}
+    valid_actions = {"ADD", "UPDATE", "CLOSE", "REOPEN"}
+
+    for index, event in enumerate(events, start=1):
+        if not isinstance(event, dict):
+            continue
+        if event.get("event") != "WORKFLOW_REMEDIATION_RECORDED":
+            continue
+
+        event_mission_id = event.get("mission_id")
+        if event_mission_id is None or not str(event_mission_id).strip():
+            raise ValueError(
+                f"Invalid remediation event at history entry {index}: mission_id is required"
+            )
+
+        action = event.get("action")
+        if action not in valid_actions:
+            raise ValueError(
+                f"Invalid remediation event at history entry {index}: invalid action"
+            )
+
+        item = event.get("item")
+        if (
+            not isinstance(item, dict)
+            or not isinstance(item.get("id"), str)
+            or not item["id"].strip()
+        ):
+            raise ValueError(
+                f"Invalid remediation event at history entry {index}: item.id is required"
+            )
+
+        if mission_id is not None and str(event_mission_id) != str(mission_id):
+            continue
+
+        records[item["id"]] = item
+
+    return records
+
+
+def _validate_ad001_scope_freeze(events, mission_id):
+    freezes = [
+        event for event in events
+        if isinstance(event, dict)
+        and event.get("event") == "AD001_SCOPE_FREEZE_APPROVED"
+        and str(event.get("mission_id")) == str(mission_id)
+    ]
+    if not freezes:
+        return
+    if len(freezes) != 1:
+        raise ValueError("scope freeze event must exist exactly once")
+
+    freeze = freezes[0]
+    if freeze.get("remediation_id") != AD001_REMEDIATION_ID:
+        raise ValueError("scope freeze remediation ID is invalid")
+
+    snapshot = freeze.get("scope_snapshot")
+    if not isinstance(snapshot, dict) or set(snapshot) != set(AD001_SCOPE_FIELDS):
+        raise ValueError("scope snapshot fields are invalid")
+
+    records = _remediation_records(events, mission_id)
+    current = records.get(AD001_REMEDIATION_ID)
+    if current is None:
+        raise ValueError("frozen AD001 record is missing")
+
+    current_snapshot = {
+        field: current[field]
+        for field in AD001_SCOPE_FIELDS
+        if field in current
+    }
+    if current_snapshot != snapshot:
+        raise ValueError("AD001 frozen scope has changed")
+
+
+def _record_ad001_scope_freeze_event(mission_id, snapshot):
+    original = HISTORY_FILE.read_bytes()
+    if original and not original.endswith(b"\n"):
+        raise ValueError("History has an incomplete final line")
+
+    event = {
+        "event": "AD001_SCOPE_FREEZE_APPROVED",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "mission_id": mission_id,
+        "remediation_id": AD001_REMEDIATION_ID,
+        "scope_snapshot": snapshot,
+    }
+    updated = original + (
+        json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n"
+    ).encode("utf-8")
+    _write_files_transactionally({HISTORY_FILE: updated})
+
+
+def _record_remediation_event(mission_id, action, item):
+    events = load_history()
+    event = {
+        "event": "WORKFLOW_REMEDIATION_RECORDED",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "mission_id": mission_id,
+        "action": action,
+        "item": item,
+    }
+    original = HISTORY_FILE.read_bytes()
+    if original and not original.endswith(b"\n"):
+        raise ValueError("History has an incomplete final line")
+    updated = original + (
+        json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n"
+    ).encode("utf-8")
+    _write_files_transactionally({HISTORY_FILE: updated})
+
+
+def _record_remediation_evidence_event(
+    mission_id, remediation_id, description, source, verification
+):
+    load_history()
+    event = {
+        "event": "WORKFLOW_REMEDIATION_EVIDENCE_RECORDED",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "mission_id": mission_id,
+        "remediation_id": remediation_id,
+        "evidence": {
+            "description": description.strip(),
+            "source": source.strip(),
+            "verification": verification.strip(),
+        },
+    }
+    original = HISTORY_FILE.read_bytes()
+    if original and not original.endswith(b"\n"):
+        raise ValueError("History has an incomplete final line")
+    updated = original + (
+        json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n"
+    ).encode("utf-8")
+    _write_files_transactionally({HISTORY_FILE: updated})
+
+
+def _remediation_evidence_records(
+    events, mission_id=None, remediation_id=None
+):
+    records = {}
+
+    for index, event in enumerate(events, start=1):
+        if not isinstance(event, dict):
+            continue
+        if event.get("event") != "WORKFLOW_REMEDIATION_EVIDENCE_RECORDED":
+            continue
+
+        event_mission_id = event.get("mission_id")
+        if event_mission_id is None or not str(event_mission_id).strip():
+            raise ValueError(
+                f"Invalid remediation evidence at history entry {index}: "
+                "mission_id is required"
+            )
+
+        item_id = event.get("remediation_id")
+        if not isinstance(item_id, str) or not item_id.strip():
+            raise ValueError(
+                f"Invalid remediation evidence at history entry {index}: "
+                "remediation_id is required"
+            )
+
+        evidence = event.get("evidence")
+        required_fields = ("description", "source", "verification")
+        if (
+            not isinstance(evidence, dict)
+            or any(
+                not isinstance(evidence.get(field), str)
+                or not evidence[field].strip()
+                for field in required_fields
+            )
+        ):
+            raise ValueError(
+                f"Invalid remediation evidence at history entry {index}: "
+                "description, source and verification are required"
+            )
+
+        if mission_id is not None and str(event_mission_id) != str(mission_id):
+            continue
+        if remediation_id is not None and item_id != remediation_id:
+            continue
+
+        records.setdefault(item_id, []).append({
+            "timestamp": event.get("timestamp", ""),
+            **evidence,
+        })
+
+    return records
+
+
+def command_remediation(args):
+    try:
+        events = load_history()
+        errors, state, _ = verify()
+        if errors or state is None:
+            print("REMEDIATION: workflow verification failed")
+            for error in errors:
+                print("ERROR:", error)
+            return 1
+
+        mission = state.get("active_mission", {})
+        mission_id = mission.get("id")
+        records = _remediation_records(events, mission_id)
+
+        if args.action == "scope-freeze":
+            if args.id != AD001_REMEDIATION_ID:
+                raise ValueError("Only NATIVE_LEDGER_AD001 can be scope-frozen")
+            if any(
+                isinstance(event, dict)
+                and event.get("event") == "AD001_SCOPE_FREEZE_APPROVED"
+                and str(event.get("mission_id")) == str(mission_id)
+                for event in events
+            ):
+                raise ValueError("AD001 scope freeze is already recorded")
+
+            item = records.get(AD001_REMEDIATION_ID)
+            if item is None:
+                raise ValueError("NATIVE_LEDGER_AD001 record is missing")
+            if any(field not in item for field in AD001_SCOPE_FIELDS):
+                raise ValueError("AD001 record is missing frozen fields")
+
+            snapshot = {
+                field: item[field] for field in AD001_SCOPE_FIELDS
+            }
+            _record_ad001_scope_freeze_event(mission_id, snapshot)
+            print("AD001 SCOPE FREEZE RECORDED:", AD001_REMEDIATION_ID)
+            return 0
+
+        if args.action == "list":
+            if not records:
+                print("No remediation records.")
+                return 0
+            for item in records.values():
+                print(
+                    f'{item["id"]} | {item["status"]} | '
+                    f'{item["priority"]} | {item["stage_id"]} | '
+                    f'{item["title"]}'
+                    + ("" if item.get("required", True) else " | OPTIONAL")
+                )
+            return 0
+
+        if args.action == "add":
+            item_id = args.id.strip()
+            if not item_id or item_id in records:
+                raise ValueError("ID is empty or already exists")
+            if not args.title.strip() or not args.description.strip():
+                raise ValueError("Title and description are required")
+
+            catalog = load_catalog()
+            catalog_mission = next(
+                (m for m in catalog.get("missions", [])
+                 if isinstance(m, dict) and str(m.get("id")) == str(mission_id)),
+                None,
+            )
+            if catalog_mission is None:
+                raise ValueError("Active mission is missing from catalog")
+
+            stage_ids = {
+                s.get("id") for s in catalog_mission.get("stages", [])
+                if isinstance(s, dict)
+            }
+            if args.stage_id not in stage_ids:
+                raise ValueError("Unknown stage_id for active mission")
+
+            try:
+                dependencies = json.loads(args.depends_on)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Invalid depends_on JSON: {exc}") from exc
+
+            if (
+                not isinstance(dependencies, list)
+                or any(not isinstance(x, str) or not x for x in dependencies)
+                or len(dependencies) != len(set(dependencies))
+                or any(x not in records for x in dependencies)
+            ):
+                raise ValueError("depends_on must be a unique list of existing remediation IDs")
+
+            priority = args.priority.upper()
+            if priority not in {"LOW", "MEDIUM", "HIGH", "CRITICAL"}:
+                raise ValueError("Invalid priority")
+
+            item = {
+                "id": item_id,
+                "stage_id": args.stage_id,
+                "title": args.title.strip(),
+                "description": args.description.strip(),
+                "priority": priority,
+                "depends_on": dependencies,
+                "owner": args.owner,
+                "repository": args.repository,
+                "path": args.path,
+                "required": not args.optional,
+                "status": "OPEN",
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+            _record_remediation_event(mission_id, "ADD", item)
+            print("REMEDIATION ADDED:", item_id)
+            return 0
+
+        item_id = args.id
+        if item_id not in records:
+            raise ValueError(f"Unknown remediation ID: {item_id}")
+        if args.action == "record-evidence":
+            description = args.description.strip()
+            source = args.source.strip()
+            verification = args.verification.strip()
+            if not description or not source or not verification:
+                raise ValueError(
+                    "Description, source and verification are required"
+                )
+            _record_remediation_evidence_event(
+                mission_id, item_id, description, source, verification
+            )
+            print("REMEDIATION EVIDENCE RECORDED:", item_id)
+            return 0
+
+        if args.action == "evidence-list":
+            evidence_records = _remediation_evidence_records(
+                events, mission_id, item_id
+            ).get(item_id, [])
+            if not evidence_records:
+                print("No remediation evidence:", item_id)
+                return 0
+            for number, evidence in enumerate(evidence_records, start=1):
+                print(f"EVIDENCE {number}:", item_id)
+                print("DESCRIPTION:", evidence["description"])
+                print("SOURCE:", evidence["source"])
+                print("VERIFICATION:", evidence["verification"])
+                print("TIMESTAMP:", evidence["timestamp"])
+            return 0
+
+        item = dict(records[item_id])
+        old_status = item.get("status")
+
+        if args.action == "update":
+            new_status = args.status.upper()
+            allowed = {
+                "OPEN": {"IN_PROGRESS", "BLOCKED", "READY_FOR_REVIEW"},
+                "IN_PROGRESS": {"BLOCKED", "READY_FOR_REVIEW"},
+                "BLOCKED": {"IN_PROGRESS", "READY_FOR_REVIEW"},
+                "READY_FOR_REVIEW": {"IN_PROGRESS", "BLOCKED"},
+            }
+            if new_status not in allowed.get(old_status, set()):
+                raise ValueError(f"Invalid status transition: {old_status} -> {new_status}")
+            item["status"] = new_status
+
+        elif args.action == "close":
+            if old_status != "READY_FOR_REVIEW":
+                raise ValueError("Remediation must be READY_FOR_REVIEW before close")
+            if not args.evidence.strip():
+                raise ValueError("Closure evidence is required")
+            dependencies = item.get("depends_on", [])
+            if any(records.get(dep, {}).get("status") != "CLOSED" for dep in dependencies):
+                raise ValueError("All dependencies must be CLOSED first")
+            item["status"] = "CLOSED"
+            item["closure_evidence"] = args.evidence.strip()
+            item["closed_at"] = datetime.now(timezone.utc).isoformat()
+
+        elif args.action == "reopen":
+            if old_status != "CLOSED":
+                raise ValueError("Only CLOSED remediation can be reopened")
+            if not args.reason.strip():
+                raise ValueError("Reopen reason is required")
+            item["status"] = "OPEN"
+            item["reopen_reason"] = args.reason.strip()
+            item.pop("closed_at", None)
+
+        _record_remediation_event(mission_id, args.action.upper(), item)
+        print(f"REMEDIATION {args.action.upper()}:", item_id, "->", item["status"])
+        return 0
+
+    except (ValueError, OSError, TypeError) as exc:
+        print("REMEDIATION: BLOCKED:", exc)
+        return 1
 
 
 def _validate_draft_data(data, existing_ids):
@@ -845,6 +1592,66 @@ def main():
         help="JSON list containing one evidence item per acceptance criterion",
     )
     evidence_parser.set_defaults(handler=command_record_stage_evidence)
+
+    plan_parser = subparsers.add_parser(
+        "record-technical-plan",
+        help="Record the six-stage technical plan pending explicit approval",
+    )
+    plan_parser.add_argument(
+        "--plan",
+        required=True,
+        help="JSON list containing exactly six technical stages",
+    )
+    plan_parser.set_defaults(handler=command_record_technical_plan)
+
+
+    remediation_parser = subparsers.add_parser("remediation")
+    remediation_sub = remediation_parser.add_subparsers(dest="action", required=True)
+
+    remediation_sub.add_parser("list").set_defaults(handler=command_remediation)
+
+    remediation_add = remediation_sub.add_parser("add")
+    remediation_add.add_argument("--id", required=True)
+    remediation_add.add_argument("--stage-id", required=True)
+    remediation_add.add_argument("--title", required=True)
+    remediation_add.add_argument("--description", required=True)
+    remediation_add.add_argument("--priority", default="MEDIUM")
+    remediation_add.add_argument("--depends-on", default="[]")
+    remediation_add.add_argument("--owner", default="")
+    remediation_add.add_argument("--repository", default="")
+    remediation_add.add_argument("--path", default="")
+    remediation_add.add_argument("--optional", action="store_true")
+    remediation_add.set_defaults(handler=command_remediation)
+
+    remediation_update = remediation_sub.add_parser("update")
+    remediation_update.add_argument("--id", required=True)
+    remediation_update.add_argument("--status", required=True)
+    remediation_update.set_defaults(handler=command_remediation)
+
+    remediation_close = remediation_sub.add_parser("close")
+    remediation_close.add_argument("--id", required=True)
+    remediation_close.add_argument("--evidence", required=True)
+    remediation_close.set_defaults(handler=command_remediation)
+
+    remediation_reopen = remediation_sub.add_parser("reopen")
+    remediation_reopen.add_argument("--id", required=True)
+    remediation_reopen.add_argument("--reason", required=True)
+    remediation_reopen.set_defaults(handler=command_remediation)
+
+    remediation_evidence = remediation_sub.add_parser("record-evidence")
+    remediation_evidence.add_argument("--id", required=True)
+    remediation_evidence.add_argument("--description", required=True)
+    remediation_evidence.add_argument("--source", required=True)
+    remediation_evidence.add_argument("--verification", required=True)
+    remediation_evidence.set_defaults(handler=command_remediation)
+
+    remediation_evidence_list = remediation_sub.add_parser("evidence-list")
+    remediation_evidence_list.add_argument("--id", required=True)
+    remediation_evidence_list.set_defaults(handler=command_remediation)
+
+    remediation_scope_freeze = remediation_sub.add_parser("scope-freeze")
+    remediation_scope_freeze.add_argument("--id", required=True)
+    remediation_scope_freeze.set_defaults(handler=command_remediation)
 
     accept_parser = subparsers.add_parser(
         "accept-stage",

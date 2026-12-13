@@ -39,6 +39,10 @@ class UVIEventBusAdapter:
         if not self.enabled:
             return False
 
+        event_id = event.get("event_id")
+        if event_id is None or not str(event_id).strip():
+            return False
+
         return bool(
             event.get("event_type")
             and event.get("source")
@@ -49,6 +53,11 @@ class UVIEventBusAdapter:
         self,
         event: Mapping[str, Any],
     ) -> ValueRequest:
+
+        raw_event_id = event.get("event_id")
+        if raw_event_id is None or not str(raw_event_id).strip():
+            raise ValueError("event_id is required")
+        event_id = str(raw_event_id)
 
         value = event.get("value") or {}
 
@@ -61,7 +70,6 @@ class UVIEventBusAdapter:
             or event.get("target")
         )
 
-        event_id = str(event.get("event_id"))
         source = str(event.get("source"))
         action = str(event.get("event_type"))
 

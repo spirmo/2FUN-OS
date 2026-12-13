@@ -5,7 +5,8 @@ import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
+from uuid import uuid4
 from pathlib import Path
 from typing import List
 
@@ -280,6 +281,139 @@ class ValueLedger:
                     "credit_transaction_id": credit_id,
                     "replayed": False,
                 }
+            except Exception:
+                if connection.in_transaction:
+                    connection.rollback()
+                raise
+
+
+    def execute_spend(
+        self, *, operation_id: str, user_id: str,
+        amount: Decimal, currency: str,
+        metadata: dict | None = None,
+    ) -> dict:
+        """Atomically debit one account and persist operation idempotency."""
+        if not isinstance(operation_id, str) or not operation_id.strip():
+            raise ValueError("Operation ID is required")
+        if not isinstance(user_id, str) or not user_id.strip():
+            raise ValueError("User ID is required")
+
+        currency = canonicalize_unit(currency)
+        if currency == POINT:
+            raise ValueError("POINT is an activity unit and cannot be spent")
+
+        try:
+            amount = Decimal(str(amount))
+        except (InvalidOperation, TypeError, ValueError) as exc:
+            raise ValueError("SPEND amount must be finite and positive") from exc
+
+        if not amount.is_finite() or amount <= 0:
+            raise ValueError("SPEND amount must be finite and positive")
+
+        saved_metadata = dict(metadata or {})
+        credits = {"CREDIT", "REWARD", "EARN", "CONVERSION_IN"}
+        debits = {"DEBIT", "SPEND", "CONVERSION_OUT"}
+
+        with closing(self._connect()) as connection:
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+
+                previous_rows = connection.execute(
+                    """
+                    SELECT transaction_id, user_id, amount, currency,
+                           transaction_type
+                    FROM uvi_ledger_entries
+                    WHERE event_id = ?
+                    """,
+                    (operation_id,),
+                ).fetchall()
+
+                if previous_rows:
+                    if len(previous_rows) != 1:
+                        raise ValueError(
+                            "Operation ID is associated with multiple ledger entries"
+                        )
+
+                    previous = previous_rows[0]
+                    try:
+                        same_request = (
+                            previous["transaction_type"] == "SPEND"
+                            and previous["user_id"] == user_id
+                            and Decimal(previous["amount"]) == amount
+                            and canonicalize_unit(previous["currency"]) == currency
+                        )
+                    except (InvalidOperation, TypeError, ValueError):
+                        same_request = False
+
+                    if not same_request:
+                        raise ValueError(
+                            "Operation ID reused with different spend details"
+                        )
+
+                    connection.commit()
+                    return {
+                        "operation_id": operation_id,
+                        "transaction_id": previous["transaction_id"],
+                        "replayed": True,
+                    }
+
+                rows = connection.execute(
+                    """
+                    SELECT amount, transaction_type
+                    FROM uvi_ledger_entries
+                    WHERE user_id = ? AND currency = ?
+                    """,
+                    (user_id, currency),
+                ).fetchall()
+
+                balance = Decimal("0")
+                for row in rows:
+                    value = Decimal(row["amount"])
+                    if row["transaction_type"] in credits:
+                        balance += value
+                    elif row["transaction_type"] in debits:
+                        balance -= value
+
+                if amount > balance:
+                    raise ValueError("Insufficient UVI balance")
+
+                transaction_id = str(uuid4())
+                timestamp = datetime.now(timezone.utc).isoformat()
+                saved_metadata.update({
+                    "financial_core_operation_id": operation_id,
+                    "unit": currency,
+                })
+
+                connection.execute(
+                    """
+                    INSERT INTO uvi_ledger_entries (
+                        transaction_id, event_id, user_id, amount,
+                        currency, transaction_type, timestamp, metadata_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        transaction_id,
+                        operation_id,
+                        user_id,
+                        str(amount),
+                        currency,
+                        "SPEND",
+                        timestamp,
+                        json.dumps(
+                            saved_metadata,
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                        ),
+                    ),
+                )
+
+                connection.commit()
+                return {
+                    "operation_id": operation_id,
+                    "transaction_id": transaction_id,
+                    "replayed": False,
+                }
+
             except Exception:
                 if connection.in_transaction:
                     connection.rollback()

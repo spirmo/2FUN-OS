@@ -1,3 +1,4 @@
+from db.migrations import run_migrations
 from db.migrations.create_concept_version_architecture import run as run_concept_migration
 from app.concepts.routes import router as concepts_router
 from app.events.routes import router as events_router
@@ -14,6 +15,7 @@ app = FastAPI(
 
 @app.on_event("startup")
 async def startup():
+    run_migrations()
     run_concept_migration()
 
 app.include_router(auth_router)

@@ -1,3 +1,4 @@
+
 import json
 import sqlite3
 import tempfile
@@ -9,17 +10,27 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
 
 from app.main import app
 from app.settlement import routes
+from db.migrations.create_native_ledger_tables import (
+    run_migration as create_native_ledger,
+)
+from db.migrations.create_uvi_ledger_tables import (
+    run_migration as migrate_uvi_ledger,
+)
 from financial_core.settlement.daily_service import DailySettlementService
 from platform_core.universal_value.ledger.value_ledger import ValueLedger
 
 
 class DailySettlementIntentIdempotencyTests(unittest.TestCase):
+
     def test_route_delegates_intent_creation_to_finance_service(self):
         user = SimpleNamespace(id="test-user-001")
-        fixed_now = datetime(2026, 10, 24, 12, 0, tzinfo=timezone.utc)
+        fixed_now = datetime(
+            2026, 10, 24, 12, 0, tzinfo=timezone.utc
+        )
 
         expected = {
             "status": "created",
@@ -29,6 +40,7 @@ class DailySettlementIntentIdempotencyTests(unittest.TestCase):
                 "status": "PENDING",
             },
         }
+
         service = SimpleNamespace(
             create_previous_day_intent=Mock(return_value=expected)
         )
@@ -48,6 +60,7 @@ class DailySettlementIntentIdempotencyTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.db_path = str(Path(self.temp_dir.name) / "api_test.db")
+
         self.user = SimpleNamespace(id="test-user-001")
         self.fixed_now = datetime(
             2026, 11, 7, 12, 0, tzinfo=timezone.utc
@@ -62,6 +75,7 @@ class DailySettlementIntentIdempotencyTests(unittest.TestCase):
         )
 
         self.original_overrides = app.dependency_overrides.copy()
+
         app.dependency_overrides[routes.get_current_user] = (
             lambda: self.user
         )
@@ -161,10 +175,17 @@ class DailySettlementIntentIdempotencyTests(unittest.TestCase):
                 "activity_validated": True,
                 "fraud_invalidated": False,
             }
+
             con.execute("""
                 INSERT INTO uvi_ledger_entries (
-                    transaction_id, event_id, user_id, amount,
-                    currency, transaction_type, timestamp, metadata_json
+                    transaction_id,
+                    event_id,
+                    user_id,
+                    amount,
+                    currency,
+                    transaction_type,
+                    timestamp,
+                    metadata_json
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 "test-point-transaction",
@@ -176,6 +197,18 @@ class DailySettlementIntentIdempotencyTests(unittest.TestCase):
                 "2026-11-06T12:00:00+00:00",
                 json.dumps(metadata),
             ))
+
+        # Create Native Ledger tables and migrate the legacy activity record.
+        migration_engine = create_engine(
+            f"sqlite:///{self.db_path}"
+        )
+
+        try:
+            with migration_engine.begin() as migration_connection:
+                create_native_ledger(migration_connection)
+                migrate_uvi_ledger(migration_connection)
+        finally:
+            migration_engine.dispose()
 
     def test_http_repeated_request_uses_finance_and_creates_one_intent(self):
         with patch.object(
@@ -192,6 +225,7 @@ class DailySettlementIntentIdempotencyTests(unittest.TestCase):
 
         self.assertEqual(first_data["status"], "created")
         self.assertEqual(second_data["status"], "existing")
+
         self.assertEqual(
             first_data["settlement"]["settlement_id"],
             second_data["settlement"]["settlement_id"],
@@ -200,6 +234,7 @@ class DailySettlementIntentIdempotencyTests(unittest.TestCase):
         metadata = json.loads(
             first_data["settlement"]["metadata_json"]
         )
+
         self.assertEqual(metadata["daily_points"], "5.5")
         self.assertEqual(metadata["drika_amount"], "1")
         self.assertEqual(metadata["remainder_points"], "1.5")
@@ -208,9 +243,11 @@ class DailySettlementIntentIdempotencyTests(unittest.TestCase):
             intent_count = con.execute(
                 "SELECT COUNT(*) FROM daily_settlement_intents"
             ).fetchone()[0]
+
             settlement_count = con.execute(
                 "SELECT COUNT(*) FROM daily_point_settlements"
             ).fetchone()[0]
+
             remainder_count = con.execute(
                 "SELECT COUNT(*) FROM daily_point_remainders"
             ).fetchone()[0]

@@ -111,8 +111,8 @@ Mining Pool ≠ Staking Pool
 - 2 ΣSHIR = 1 2FUNC
 - 1 2FUNC = 20,000 POINT
 - 1 2FUNC = 5,000 Drika
-- 1 Drik = 10,000,000,000,000 Drika
-- 1 Drik = 2,000,000,000 2FUNC
+- 1 Drik = 10,000,000,000 Drika
+- 1 Drik = 2,000,000 2FUNC
 
 این روابط، روابط محاسباتی/ارزشی هستند و به‌تنهایی به معنی ایجاد خودکار 2FUNC برای هر مقدار POINT نیستند.
 

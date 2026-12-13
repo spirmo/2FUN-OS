@@ -1,9 +1,16 @@
 from sqlalchemy import text
-from db.database import engine
 
 
-def run():
+def run(connection=None):
+    if connection is not None:
+        _run_migration(connection)
+        return
+    from db.database import engine
     with engine.begin() as conn:
+        _run_migration(conn)
+
+
+def _run_migration(conn):
 
         # =========================================================
         # 1. CONCEPT IDENTITY

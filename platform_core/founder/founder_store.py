@@ -1,14 +1,43 @@
-import sqlite3
 import json
 import time
+from pathlib import Path
+
+from db.database import DB_PATH, _managed_storage_connection
 
 
 class FounderStore:
 
-    def __init__(self, db_path="founder_queue.db"):
+    def __init__(self, db_path=None):
+        if db_path is not None:
+            requested_path = Path(db_path).expanduser().resolve()
+            central_path = DB_PATH.resolve()
 
-        self.conn = sqlite3.connect(db_path, check_same_thread=False)
-        self._create_table()
+            if requested_path != central_path:
+                raise ValueError(
+                    "FounderStore only supports the central database path"
+                )
+
+        self._connection_lease = _managed_storage_connection()
+        self.conn = self._connection_lease
+
+        try:
+            self._create_table()
+        except BaseException:
+            try:
+                self.close()
+            except Exception:
+                pass
+            raise
+
+    def close(self):
+        lease = getattr(self, "_connection_lease", None)
+
+        if lease is None:
+            return
+
+        self._connection_lease = None
+        self.conn = None
+        lease.close()
 
     def _create_table(self):
 
