@@ -10,6 +10,8 @@ from db.database import engine as central_engine
 from platform_core.native_ledger.transaction import LedgerTransaction
 from platform_core.native_ledger.storage import SQLiteStorageBackend
 from platform_core.native_ledger.contracts import (
+    CompensationRequest,
+    CompensationRecord,
     NativeLedgerIssueRequest,
     NativeLedgerIssuanceRecord,
     NativeLedgerTransferRequest,
@@ -137,6 +139,10 @@ class NativeLedgerEngine:
                 activity_record_write_handler=getattr(storage, "insert_activity_record", None),
                 activity_record_read_handler=getattr(storage, "get_activity_record", None),
                 activity_records_by_user_handler=getattr(storage, "list_activity_records", None),
+                compensation_handler=(
+                    (lambda request: self._compensate(storage, request))
+                    if storage is not None else None
+                ),
                 idempotency_read_handler=getattr(storage, "get_idempotency_record", None),
                 idempotency_write_handler=getattr(storage, "insert_idempotency_record", None),
                 outbox_read_handler=getattr(storage, "get_outbox_record", None),
@@ -235,6 +241,100 @@ class NativeLedgerEngine:
             amount_base_units=request.amount_base_units,
             sender_balance_after=sender_after,
             recipient_balance_after=recipient_after,
+        )
+
+    def _compensate(self, storage, request):
+        """Atomically reverse a transfer and its associated fee, if any."""
+        if not isinstance(request, CompensationRequest):
+            raise TypeError("request must be a CompensationRequest")
+
+        if request.operation_id == request.original_operation_id:
+            raise ValueError("compensation and original operation IDs must differ")
+
+        if storage.operation_exists(request.operation_id):
+            raise DuplicateOperationError("compensation operation ID has already been used")
+
+        if storage.get_compensation_by_original(request.original_operation_id):
+            raise DuplicateOperationError(
+                "original operation has already been compensated"
+            )
+
+        original = self._read_transaction(
+            storage, request.original_operation_id
+        )
+        if original is None:
+            raise ValueError("original operation does not exist")
+        if original.operation_type != "TRANSFER":
+            raise ValueError("only transfer operations can be compensated")
+
+        fee = original.fee_details
+        amount = original.amount_base_units
+        sender = original.sender
+        recipient = original.recipient
+
+        recipient_balance = storage.get_balance(recipient)
+        if recipient_balance < amount:
+            raise InsufficientBalanceError(
+                "recipient has insufficient balance for compensation"
+            )
+
+        sender_credit = amount
+        fee_recipient = None
+        fee_drika = 0
+        fee_base_units = 0
+        fee_operation_type = None
+        resource_units = 0
+        fee_recipient_balance_after = None
+
+        if fee is not None:
+            fee_recipient = fee.fee_recipient
+            fee_drika = fee.fee_drika
+            fee_base_units = fee.fee_base_units
+            fee_operation_type = fee.operation_type
+            resource_units = fee.resource_units
+
+            fee_balance = storage.get_balance(fee_recipient)
+            if fee_balance < fee_base_units:
+                raise InsufficientBalanceError(
+                    "fee recipient has insufficient balance for compensation"
+                )
+            fee_recipient_balance_after = fee_balance - fee_base_units
+            sender_credit += fee_base_units
+
+        sender_balance_after = storage.get_balance(sender) + sender_credit
+        recipient_balance_after = recipient_balance - amount
+
+        # All checks precede writes. The enclosing engine transaction
+        # makes the compensation record and balance changes atomic.
+        storage.insert_compensation(
+            request.operation_id,
+            request.original_operation_id,
+            request.reason,
+        )
+        storage.set_balance(sender, sender_balance_after)
+        storage.set_balance(recipient, recipient_balance_after)
+
+        if fee is not None:
+            storage.set_balance(
+                fee_recipient, fee_recipient_balance_after
+            )
+
+        return CompensationRecord(
+            operation_id=request.operation_id,
+            original_operation_id=request.original_operation_id,
+            reason=request.reason,
+            original_operation_type=original.operation_type,
+            sender=sender,
+            recipient=recipient,
+            amount_base_units=amount,
+            fee_recipient=fee_recipient,
+            fee_drika=fee_drika,
+            fee_base_units=fee_base_units,
+            fee_operation_type=fee_operation_type,
+            resource_units=resource_units,
+            sender_balance_after=sender_balance_after,
+            recipient_balance_after=recipient_balance_after,
+            fee_recipient_balance_after=fee_recipient_balance_after,
         )
 
     def transfer_with_fee(self, request):

@@ -231,3 +231,136 @@ class ActivityRecordContractTests(unittest.TestCase):
             with self.subTest(model=model.__name__):
                 with self.assertRaises(FrozenInstanceError):
                     instance.user_id = "changed"
+
+
+class CompensationContractTests(unittest.TestCase):
+    def setUp(self):
+        from dataclasses import FrozenInstanceError
+        from platform_core.native_ledger.contracts import (
+            CompensationRequest,
+            CompensationRecord,
+        )
+        self.Request = CompensationRequest
+        self.Record = CompensationRecord
+        self.FrozenInstanceError = FrozenInstanceError
+
+    def request_values(self):
+        return {
+            "operation_id": "comp-001",
+            "original_operation_id": "transfer-001",
+            "reason": "Correction of original transfer",
+        }
+
+    def ordinary_record_values(self):
+        return {
+            **self.request_values(),
+            "original_operation_type": "TRANSFER",
+            "sender": "account-a",
+            "recipient": "account-b",
+            "amount_base_units": 100,
+            "fee_recipient": None,
+            "fee_drika": 0,
+            "fee_base_units": 0,
+            "fee_operation_type": None,
+            "resource_units": 0,
+            "sender_balance_after": 500,
+            "recipient_balance_after": 300,
+            "fee_recipient_balance_after": None,
+        }
+
+    def fee_record_values(self):
+        return {
+            **self.request_values(),
+            "original_operation_type": "TRANSFER",
+            "sender": "account-a",
+            "recipient": "account-b",
+            "amount_base_units": 100,
+            "fee_recipient": "account-c",
+            "fee_drika": 2,
+            "fee_base_units": 20,
+            "fee_operation_type": "TRANSFER",
+            "resource_units": 5,
+            "sender_balance_after": 520,
+            "recipient_balance_after": 300,
+            "fee_recipient_balance_after": 80,
+        }
+
+    def test_valid_request_and_records(self):
+        self.assertIsNotNone(self.Request(**self.request_values()))
+        self.assertIsNotNone(self.Record(**self.ordinary_record_values()))
+        self.assertIsNotNone(self.Record(**self.fee_record_values()))
+
+    def test_empty_text_fields_are_rejected(self):
+        for model, values in (
+            (self.Request, self.request_values()),
+            (self.Record, self.ordinary_record_values()),
+        ):
+            for field, value in values.items():
+                if isinstance(value, str):
+                    changed = dict(values)
+                    changed[field] = " "
+                    with self.subTest(model=model.__name__, field=field):
+                        with self.assertRaises(ValueError):
+                            model(**changed)
+
+    def test_same_operation_ids_are_rejected(self):
+        for model, values in (
+            (self.Request, self.request_values()),
+            (self.Record, self.ordinary_record_values()),
+        ):
+            changed = dict(values)
+            changed["original_operation_id"] = changed["operation_id"]
+            with self.subTest(model=model.__name__):
+                with self.assertRaises(ValueError):
+                    model(**changed)
+
+    def test_invalid_amounts_and_balances_are_rejected(self):
+        for field in (
+            "amount_base_units",
+            "fee_drika",
+            "fee_base_units",
+            "resource_units",
+            "sender_balance_after",
+            "recipient_balance_after",
+        ):
+            for invalid in (-1, True, 1.5):
+                values = self.ordinary_record_values()
+                values[field] = invalid
+                with self.subTest(field=field, invalid=invalid):
+                    with self.assertRaises(ValueError):
+                        self.Record(**values)
+
+    def test_fee_details_must_be_complete(self):
+        values = self.ordinary_record_values()
+        values["fee_recipient"] = "account-c"
+        with self.assertRaises(ValueError):
+            self.Record(**values)
+
+        values = self.fee_record_values()
+        values["fee_recipient_balance_after"] = None
+        with self.assertRaises(ValueError):
+            self.Record(**values)
+
+    def test_fee_recipient_must_be_distinct(self):
+        for account in ("account-a", "account-b"):
+            values = self.fee_record_values()
+            values["fee_recipient"] = account
+            with self.subTest(account=account):
+                with self.assertRaises(ValueError):
+                    self.Record(**values)
+
+    def test_models_are_immutable(self):
+        request = self.Request(**self.request_values())
+        record = self.Record(**self.ordinary_record_values())
+
+        with self.assertRaises(self.FrozenInstanceError):
+            request.reason = "changed"
+
+        with self.assertRaises(self.FrozenInstanceError):
+            record.amount_base_units = 999
+
+    def test_transaction_protocol_exposes_compensation(self):
+        from platform_core.native_ledger.contracts import LedgerTransaction
+
+        self.assertTrue(callable(getattr(LedgerTransaction, "compensate", None)))
+

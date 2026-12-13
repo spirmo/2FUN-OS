@@ -268,3 +268,33 @@ def run_migration(connection):
         CREATE INDEX IF NOT EXISTS ix_ledger_outbox_status_lease
         ON ledger_outbox (status, lease_expires_at)
     """)
+
+    # AD004: Enforce immutable committed ledger records.
+    immutable_tables = (
+        "ledger_transfers",
+        "ledger_issuances",
+        "ledger_fee_payments",
+        "ledger_activity_records",
+    )
+
+    for table in immutable_tables:
+        connection.exec_driver_sql(
+            f"""
+            CREATE TRIGGER IF NOT EXISTS
+            trg_{table}_immutable_update
+            BEFORE UPDATE ON {table}
+            BEGIN
+                SELECT RAISE(ABORT, 'AD004: committed ledger records are immutable');
+            END
+            """
+        )
+        connection.exec_driver_sql(
+            f"""
+            CREATE TRIGGER IF NOT EXISTS
+            trg_{table}_immutable_delete
+            BEFORE DELETE ON {table}
+            BEGIN
+                SELECT RAISE(ABORT, 'AD004: committed ledger records are immutable');
+            END
+            """
+        )

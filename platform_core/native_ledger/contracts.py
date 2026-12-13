@@ -292,6 +292,82 @@ class NativeLedgerIssuanceRecord:
         _require_non_negative_integer("balance_after", self.balance_after)
 
 
+@dataclass(frozen=True)
+class CompensationRequest:
+    """Request to compensate one previously committed transfer."""
+
+    operation_id: str
+    original_operation_id: str
+    reason: str
+
+    def __post_init__(self):
+        _require_text("operation_id", self.operation_id)
+        _require_text("original_operation_id", self.original_operation_id)
+        _require_text("reason", self.reason)
+        if self.operation_id == self.original_operation_id:
+            raise ValueError("compensation and original operation IDs must differ")
+
+
+@dataclass(frozen=True)
+class CompensationRecord:
+    """Immutable result containing the original transfer and compensation state."""
+
+    operation_id: str
+    original_operation_id: str
+    reason: str
+    original_operation_type: str
+    sender: str
+    recipient: str
+    amount_base_units: int
+    fee_recipient: Optional[str]
+    fee_drika: int
+    fee_base_units: int
+    fee_operation_type: Optional[str]
+    resource_units: int
+    sender_balance_after: int
+    recipient_balance_after: int
+    fee_recipient_balance_after: Optional[int]
+
+    def __post_init__(self):
+        _require_text("operation_id", self.operation_id)
+        _require_text("original_operation_id", self.original_operation_id)
+        _require_text("reason", self.reason)
+        _require_text("original_operation_type", self.original_operation_type)
+        _require_text("sender", self.sender)
+        _require_text("recipient", self.recipient)
+
+        if self.operation_id == self.original_operation_id:
+            raise ValueError("compensation and original operation IDs must differ")
+        if self.sender == self.recipient:
+            raise ValueError("sender and recipient must be different")
+
+        _require_positive_integer("amount_base_units", self.amount_base_units)
+        _require_non_negative_integer("fee_drika", self.fee_drika)
+        _require_non_negative_integer("fee_base_units", self.fee_base_units)
+        _require_non_negative_integer("resource_units", self.resource_units)
+        _require_non_negative_integer("sender_balance_after", self.sender_balance_after)
+        _require_non_negative_integer("recipient_balance_after", self.recipient_balance_after)
+
+        if self.fee_recipient is None:
+            if self.fee_operation_type is not None:
+                raise ValueError("fee_operation_type requires fee_recipient")
+            if self.fee_recipient_balance_after is not None:
+                raise ValueError("fee balance requires fee_recipient")
+            if self.fee_drika != 0 or self.fee_base_units != 0 or self.resource_units != 0:
+                raise ValueError("fee values must be zero without a fee recipient")
+        else:
+            _require_text("fee_recipient", self.fee_recipient)
+            _require_text("fee_operation_type", self.fee_operation_type)
+            if self.fee_recipient in (self.sender, self.recipient):
+                raise ValueError("fee_recipient must differ from sender and recipient")
+            if self.fee_recipient_balance_after is None:
+                raise ValueError("fee recipient balance is required")
+            _require_non_negative_integer(
+                "fee_recipient_balance_after",
+                self.fee_recipient_balance_after,
+            )
+
+
 class LedgerTransaction(Protocol):
     """Opaque transaction handle independent of storage technology."""
 
@@ -331,6 +407,11 @@ class LedgerTransaction(Protocol):
     def transfer_with_fee(
         self, request: TransferWithFeeRequest
     ) -> "TransferWithFeeRecord":
+        ...
+
+    def compensate(
+        self, request: CompensationRequest
+    ) -> CompensationRecord:
         ...
 
     def enlist(self, participant: "TransactionParticipant") -> None:

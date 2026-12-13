@@ -40,6 +40,13 @@ class StorageTransaction(Protocol):
     ) -> None: ...
     def operation_exists(self, operation_id: str) -> bool: ...
     def get_transaction(self, operation_id: str) -> Optional[dict]: ...
+    def get_compensation_by_original(
+        self, original_operation_id: str
+    ) -> Optional[dict]: ...
+    def insert_compensation(
+        self, compensation_operation_id: str,
+        original_operation_id: str, reason: str,
+    ) -> None: ...
     def get_balance(self, account: str) -> int: ...
     def delete_balance(self, account: str) -> None: ...
     def set_ledger_meta(self, key: str, value: str) -> None: ...
@@ -307,6 +314,23 @@ class SQLiteStorageTransaction:
             (operation_id,),
         ).fetchone()
         return row is not None
+
+    def get_compensation_by_original(self, original_operation_id):
+        row = self.__connection.execute(
+            """
+            SELECT compensation_operation_id, original_operation_id, reason
+            FROM ledger_compensations
+            WHERE original_operation_id = ?
+            """,
+            (original_operation_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "compensation_operation_id": row[0],
+            "original_operation_id": row[1],
+            "reason": row[2],
+        }
 
     def get_balance(self, account):
         row = self.__connection.execute(
@@ -608,6 +632,19 @@ class SQLiteStorageTransaction:
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             values,
+        )
+
+    def insert_compensation(
+        self, compensation_operation_id, original_operation_id, reason
+    ):
+        self.__connection.execute(
+            """
+            INSERT INTO ledger_compensations (
+                compensation_operation_id, original_operation_id, reason
+            )
+            VALUES (?, ?, ?)
+            """,
+            (compensation_operation_id, original_operation_id, reason),
         )
 
     @staticmethod

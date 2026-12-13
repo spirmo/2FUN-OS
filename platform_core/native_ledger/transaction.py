@@ -1,7 +1,10 @@
 """Backend-independent transaction lifecycle and participant coordination."""
 
 from contextlib import contextmanager
-from .contracts import ActivityRecordRequest, ActivityRecord
+from .contracts import (
+    ActivityRecordRequest, ActivityRecord,
+    CompensationRequest, CompensationRecord,
+)
 
 
 class LedgerTransaction:
@@ -30,6 +33,7 @@ class LedgerTransaction:
         activity_record_write_handler=None,
         activity_record_read_handler=None,
         activity_records_by_user_handler=None,
+        compensation_handler=None,
         idempotency_read_handler=None,
         idempotency_write_handler=None,
         outbox_read_handler=None,
@@ -59,6 +63,8 @@ class LedgerTransaction:
         self._activity_record_write_handler = activity_record_write_handler
         self._activity_record_read_handler = activity_record_read_handler
         self._activity_records_by_user_handler = activity_records_by_user_handler
+        self._compensation_handler = compensation_handler
+
         self._idempotency_read_handler = idempotency_read_handler
         self._idempotency_write_handler = idempotency_write_handler
         self._outbox_read_handler = outbox_read_handler
@@ -96,6 +102,17 @@ class LedgerTransaction:
         if not callable(self._transfer_with_fee_handler):
             raise RuntimeError("ledger transfer-with-fee operation is unavailable")
         return self._transfer_with_fee_handler(request)
+
+    def compensate(self, request):
+        self._require_active()
+        if not isinstance(request, CompensationRequest):
+            raise TypeError("request must be a CompensationRequest")
+        if not callable(self._compensation_handler):
+            raise RuntimeError("compensation operation is unavailable")
+        result = self._compensation_handler(request)
+        if not isinstance(result, CompensationRecord):
+            raise TypeError("compensation handler must return a CompensationRecord")
+        return result
 
     def record_activity(self, request):
         self._require_active()
