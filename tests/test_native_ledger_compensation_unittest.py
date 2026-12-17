@@ -29,14 +29,18 @@ class NativeLedgerCompensationTests(unittest.TestCase):
                     tx_id TEXT PRIMARY KEY,
                     sender TEXT NOT NULL,
                     recipient TEXT NOT NULL,
-                    amount TEXT NOT NULL
+                    amount TEXT NOT NULL,
+                            requested_value TEXT,
+                            requested_unit_code TEXT
                 )
             """)
             connection.exec_driver_sql("""
                 CREATE TABLE ledger_issuances (
                     tx_id TEXT PRIMARY KEY,
                     recipient TEXT NOT NULL,
-                    amount TEXT NOT NULL
+                    amount TEXT NOT NULL,
+                            requested_value TEXT,
+                            requested_unit_code TEXT
                 )
             """)
             connection.exec_driver_sql("""

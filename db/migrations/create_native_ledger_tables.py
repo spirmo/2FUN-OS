@@ -1,5 +1,48 @@
 """Create and migrate persistent native 2FUNC ledger tables."""
 
+def _migrate_native_amount_scale(connection):
+    """Safely establish Native Ledger scale without guessing legacy data."""
+    marker_key = "native_amount_scale"
+    marker = connection.exec_driver_sql(
+        "SELECT value FROM ledger_meta WHERE key = ?",
+        (marker_key,),
+    ).fetchone()
+
+    if marker is not None:
+        if marker[0] != "2":
+            raise RuntimeError(
+                f"unsupported native amount scale marker: {marker[0]!r}"
+            )
+        return
+
+    tables = (
+        "ledger_balances",
+        "ledger_transfers",
+        "ledger_issuances",
+        "ledger_fee_payments",
+    )
+    total_rows = 0
+    for table in tables:
+        total_rows += connection.exec_driver_sql(
+            f'SELECT COUNT(*) FROM "{table}"'
+        ).scalar_one()
+
+    issued = connection.exec_driver_sql(
+        "SELECT COUNT(*) FROM ledger_meta WHERE key = 'issued_supply'"
+    ).scalar_one()
+
+    if total_rows or issued:
+        raise RuntimeError(
+            "native amount scale is unknown: populated ledger has no "
+            "native_amount_scale marker; refusing to alter financial data"
+        )
+
+    connection.exec_driver_sql(
+        "INSERT INTO ledger_meta(key, value) VALUES (?, ?)",
+        (marker_key, "2"),
+    )
+
+
 def run_migration(connection):
     """Prepare native ledger tables using the caller-owned transaction."""
 
@@ -214,6 +257,135 @@ def run_migration(connection):
 
 
 
+    _migrate_native_amount_scale(connection)
+
+    # AD008: preserve original requested values alongside canonical amounts.
+    for table in ("ledger_transfers", "ledger_issuances"):
+        existing_columns = {
+            row[1]
+            for row in connection.exec_driver_sql(
+                f"PRAGMA table_info({table})"
+            ).fetchall()
+        }
+
+        if "requested_value" not in existing_columns:
+            connection.exec_driver_sql(
+                f"ALTER TABLE {table} ADD COLUMN requested_value TEXT"
+            )
+
+        if "requested_unit_code" not in existing_columns:
+            connection.exec_driver_sql(
+                f"ALTER TABLE {table} ADD COLUMN requested_unit_code TEXT"
+            )
+
+    # AD013: preserve optional temporal pricing and execution evidence.
+    for table in ("ledger_transfers", "ledger_issuances"):
+        existing_columns = {
+            row[1]
+            for row in connection.exec_driver_sql(
+                f"PRAGMA table_info({table})"
+            ).fetchall()
+        }
+
+        for column in (
+            "pricing_decision_at",
+            "price_valid_from",
+            "price_valid_until",
+            "executed_at",
+        ):
+            if column not in existing_columns:
+                connection.exec_driver_sql(
+                    f"ALTER TABLE {table} ADD COLUMN {column} TEXT"
+                )
+
+    # AD004 / AD005: canonical operation index and compensation records.
+    connection.exec_driver_sql("""
+        CREATE TABLE IF NOT EXISTS ledger_operations (
+            tx_id TEXT PRIMARY KEY,
+            operation_type TEXT NOT NULL
+                CHECK (operation_type IN ('TRANSFER', 'ISSUANCE'))
+        )
+    """)
+
+    # Backfill legacy operation IDs without hiding cross-type collisions.
+    connection.exec_driver_sql("""
+        INSERT OR IGNORE INTO ledger_operations (tx_id, operation_type)
+        SELECT tx_id, 'TRANSFER' FROM ledger_transfers
+    """)
+    connection.exec_driver_sql("""
+        INSERT OR IGNORE INTO ledger_operations (tx_id, operation_type)
+        SELECT tx_id, 'ISSUANCE' FROM ledger_issuances
+    """)
+
+    conflict = connection.exec_driver_sql("""
+        SELECT t.tx_id
+        FROM ledger_transfers AS t
+        LEFT JOIN ledger_operations AS o ON o.tx_id = t.tx_id
+        WHERE o.operation_type IS NULL OR o.operation_type <> 'TRANSFER'
+        UNION ALL
+        SELECT i.tx_id
+        FROM ledger_issuances AS i
+        LEFT JOIN ledger_operations AS o ON o.tx_id = i.tx_id
+        WHERE o.operation_type IS NULL OR o.operation_type <> 'ISSUANCE'
+        LIMIT 1
+    """).fetchone()
+    if conflict:
+        raise RuntimeError(
+            f"conflicting or invalid legacy ledger operation ID: {conflict[0]}"
+        )
+
+    connection.exec_driver_sql("""
+        CREATE TABLE IF NOT EXISTS ledger_compensations (
+            compensation_operation_id TEXT PRIMARY KEY,
+            original_operation_id TEXT NOT NULL UNIQUE,
+            reason TEXT NOT NULL,
+            FOREIGN KEY (original_operation_id)
+                REFERENCES ledger_operations(tx_id)
+        )
+    """)
+
+    compensation_columns = {
+        row[1]: str(row[2]).upper()
+        for row in connection.exec_driver_sql(
+            "PRAGMA table_info(ledger_compensations)"
+        ).fetchall()
+    }
+    required_compensation_columns = {
+        "compensation_operation_id": "TEXT",
+        "original_operation_id": "TEXT",
+        "reason": "TEXT",
+    }
+    if any(
+        compensation_columns.get(column) != declared_type
+        for column, declared_type in required_compensation_columns.items()
+    ):
+        raise RuntimeError("incompatible ledger_compensations schema")
+
+    connection.exec_driver_sql("""
+        CREATE TRIGGER IF NOT EXISTS
+        trg_ledger_compensations_global_id_insert
+        BEFORE INSERT ON ledger_compensations
+        WHEN EXISTS (
+            SELECT 1 FROM ledger_operations
+            WHERE tx_id = NEW.compensation_operation_id
+        )
+        BEGIN
+            SELECT RAISE(ABORT, 'AD004: duplicate global ledger operation ID');
+        END
+    """)
+    connection.exec_driver_sql("""
+        CREATE TRIGGER IF NOT EXISTS
+        trg_ledger_operations_global_id_insert
+        BEFORE INSERT ON ledger_operations
+        WHEN EXISTS (
+            SELECT 1 FROM ledger_compensations
+            WHERE compensation_operation_id = NEW.tx_id
+        )
+        BEGIN
+            SELECT RAISE(ABORT, 'AD004: duplicate global ledger operation ID');
+        END
+    """)
+
     connection.exec_driver_sql("""
         CREATE TABLE IF NOT EXISTS ledger_idempotency (
             operation_id TEXT PRIMARY KEY,
@@ -271,10 +443,12 @@ def run_migration(connection):
 
     # AD004: Enforce immutable committed ledger records.
     immutable_tables = (
+        "ledger_operations",
         "ledger_transfers",
         "ledger_issuances",
         "ledger_fee_payments",
         "ledger_activity_records",
+        "ledger_compensations",
     )
 
     for table in immutable_tables:

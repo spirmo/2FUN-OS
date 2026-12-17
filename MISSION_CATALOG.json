@@ -6,7 +6,7 @@
     {
       "id": 1,
       "title": "Complete the 2FUNC core and its value, recording, supply, and release-preparation mechanisms",
-      "status": "ACTIVE",
+      "status": "CLOSED",
       "approval": "APPROVED",
       "depends_on": [],
       "scope": {
@@ -137,7 +137,7 @@
             "گزارش نهایی وضعیت پیاده‌سازی، آزمون و راستی‌آزمایی ارائه شده باشد.",
             "بستن مأموریت فقط پس از تأیید صریح و مستقل کاربر انجام شود."
           ],
-          "status": "ACTIVE"
+          "status": "COMPLETED"
         }
       ],
       "technical_stage_plan": {
@@ -231,7 +231,7 @@
               "گزارش نهایی وضعیت پیاده‌سازی، آزمون و راستی‌آزمایی ارائه شده باشد.",
               "بستن مأموریت فقط پس از تأیید صریح و مستقل کاربر انجام شود."
             ],
-            "status": "ACTIVE"
+            "status": "COMPLETED"
           }
         ]
       },

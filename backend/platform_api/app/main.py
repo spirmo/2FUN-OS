@@ -1,3 +1,16 @@
+# Resolve the sibling Finance repository before importing Finance modules.
+import sys
+from pathlib import Path
+
+FINANCE_REPO = (
+    Path(__file__).resolve().parents[3].parent
+    / "2FUN-FINANCE-BLOCKCHAIN"
+)
+if (FINANCE_REPO / "financial_core").is_dir():
+    finance_path = str(FINANCE_REPO)
+    if finance_path not in sys.path:
+        sys.path.insert(0, finance_path)
+
 from db.migrations import run_migrations
 from db.migrations.create_concept_version_architecture import run as run_concept_migration
 from app.concepts.routes import router as concepts_router

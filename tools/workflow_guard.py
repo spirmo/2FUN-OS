@@ -59,6 +59,479 @@ def verify():
 
     try:
         state = load_state()
+        events = load_history()
+        catalog = load_catalog()
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        errors.append(f"Cannot read workflow data: {exc}")
+        return errors, None, []
+
+    mission = state.get("active_mission", {})
+    catalog_missions = catalog.get("missions", [])
+    catalog_active_id = catalog.get("active_mission_id")
+    catalog_active = next(
+        (item for item in catalog_missions
+         if str(item.get("id")) == str(catalog_active_id)),
+        None,
+    )
+
+    if str(catalog_active_id) != str(mission.get("id")):
+        errors.append("Catalog active mission ID does not match workflow state.")
+    if catalog_active is None:
+        errors.append("Mission is missing from mission catalog.")
+
+    if catalog_active is not None:
+        catalog_stages = catalog_active.get("stages", [])
+    else:
+        catalog_stages = []
+
+    if not any(
+        isinstance(event, dict)
+        and event.get("event") == "MISSION_BASELINE_APPROVED"
+        and str(event.get("mission_id")) == str(mission.get("id"))
+        for event in events
+    ):
+        errors.append("Mission baseline approval event is missing.")
+
+    try:
+        _validate_ad001_scope_freeze(events, mission.get("id"))
+    except ValueError as exc:
+        errors.append(f"AD001 scope freeze invalid: {exc}")
+
+    if not MISSION_FILE.read_text(encoding="utf-8").strip():
+        errors.append("Mission document is empty.")
+
+    status = mission.get("status")
+    current_stage_id = mission.get("current_stage")
+
+    if status == "ACTIVE":
+        if catalog_active is None or catalog_active.get("status") != "ACTIVE":
+            errors.append("Catalog active mission status is not ACTIVE.")
+
+        if mission.get("closure_approved") is not False:
+            errors.append("Unexpected mission closure approval state.")
+
+        current_matches = [
+            item for item in catalog_stages
+            if isinstance(item, dict) and item.get("id") == current_stage_id
+        ]
+        active_stage_ids = [
+            item.get("id") for item in catalog_stages
+            if isinstance(item, dict) and item.get("status") == "ACTIVE"
+        ]
+
+        if len(current_matches) != 1 or current_matches[0].get("status") != "ACTIVE":
+            errors.append("Workflow current stage is missing, ambiguous, or not ACTIVE.")
+        if active_stage_ids != [current_stage_id]:
+            errors.append("Workflow catalog must have exactly one ACTIVE stage matching current stage.")
+
+        technical_plan = (
+            catalog_active.get("technical_stage_plan")
+            if isinstance(catalog_active, dict) else None
+        )
+        if isinstance(technical_plan, dict) and technical_plan.get("status") == "APPROVED":
+            try:
+                plan_stages = _validate_technical_stage_plan(technical_plan.get("stages"))
+            except ValueError as exc:
+                errors.append(f"Approved technical plan is invalid: {exc}")
+            else:
+                for plan_stage in plan_stages:
+                    matches = [
+                        item for item in catalog_stages
+                        if isinstance(item, dict) and item.get("id") == plan_stage["id"]
+                    ]
+                    expected = next(
+                        (item.get("status") for item in technical_plan["stages"]
+                         if isinstance(item, dict) and item.get("id") == plan_stage["id"]),
+                        None,
+                    )
+                    if len(matches) != 1:
+                        errors.append(
+                            f"Approved technical plan stage is missing or ambiguous: {plan_stage['id']}"
+                        )
+                    elif matches[0].get("status") != expected:
+                        errors.append(f"Technical plan stage status mismatch: {plan_stage['id']}")
+
+        action = state.get("next_action")
+        expected_action_id = (
+            "BUILD_EVIDENCE_BASED_TECHNICAL_STAGE_PLAN"
+            if current_stage_id == "MISSION_TECHNICAL_PLAN"
+            else current_stage_id
+        )
+        if not isinstance(action, dict) or action.get("id") != expected_action_id:
+            errors.append("Next action does not match the current workflow stage.")
+
+    elif status == "CLOSED":
+        final_id = "FINAL_ASSESSMENT_MISSION_APPROVAL"
+        if catalog_active is None or catalog_active.get("status") != "CLOSED":
+            errors.append("Closed mission catalog status is invalid.")
+        if mission.get("closure_approved") is not True:
+            errors.append("Closed mission lacks explicit closure approval.")
+        if mission.get("acceptance_criteria", {}).get("user_closure_approval") != "APPROVED":
+            errors.append("User closure approval is not recorded.")
+
+        if any(
+            isinstance(item, dict) and item.get("status") == "ACTIVE"
+            for item in catalog_stages
+        ):
+            errors.append("Closed mission still contains an ACTIVE stage.")
+
+        final_matches = [
+            item for item in catalog_stages
+            if isinstance(item, dict) and item.get("id") == final_id
+        ]
+        if len(final_matches) != 1 or final_matches[0].get("status") != "COMPLETED":
+            errors.append("Final assessment stage is not COMPLETED.")
+
+        criteria_keys = {
+            "core_components_implemented",
+            "central_uvi_and_database_integration",
+            "value_calculations_and_transaction_records",
+            "idempotency_and_duplicate_handling",
+            "approved_supply_and_release_rules",
+            "relevant_tests",
+            "documentation_and_release_readiness",
+        }
+        criteria = mission.get("acceptance_criteria", {})
+        if not isinstance(criteria, dict):
+            errors.append("Mission acceptance criteria are invalid.")
+        else:
+            if set(criteria) != criteria_keys | {"user_closure_approval"}:
+                errors.append("Mission acceptance criteria keys are invalid.")
+            if any(criteria.get(key) != "VERIFIED" for key in criteria_keys):
+                errors.append("Not all mission acceptance criteria are VERIFIED.")
+
+        close_events = [
+            event for event in events
+            if isinstance(event, dict)
+            and event.get("event") == "MISSION_CLOSED"
+            and str(event.get("mission_id")) == str(mission.get("id"))
+        ]
+        if len(close_events) != 1:
+            errors.append("Exactly one valid MISSION_CLOSED event is required.")
+        else:
+            close_event = close_events[0]
+            if not str(close_event.get("approval_text", "")).strip():
+                errors.append("Mission closure event has no approval text.")
+            if close_event.get("scope_note") != (
+                "Mission 1 technical closure only; not public deployment approval."
+            ):
+                errors.append("Mission closure scope note is missing or invalid.")
+
+        stage_events = [
+            event for event in events
+            if isinstance(event, dict)
+            and event.get("event") == "WORKFLOW_STAGE_ACCEPTANCE_EVIDENCE_RECORDED"
+            and str(event.get("mission_id")) == str(mission.get("id"))
+            and event.get("stage_id") == final_id
+        ]
+        if len(stage_events) != 1:
+            errors.append("Final stage evidence event is missing or duplicated.")
+        else:
+            stage_def = final_matches[0] if len(final_matches) == 1 else {}
+            expected = stage_def.get("acceptance", [])
+            evidence = stage_events[0].get("acceptance_evidence")
+            if (
+                not isinstance(evidence, list)
+                or len(evidence) != len(expected)
+                or any(
+                    not isinstance(item, dict)
+                    or item.get("criterion") != criterion
+                    or not isinstance(item.get("evidence"), str)
+                    or not item["evidence"].strip()
+                    for criterion, item in zip(expected, evidence)
+                )
+            ):
+                errors.append("Final stage acceptance evidence is invalid.")
+
+        acceptance_events = [
+            event for event in events
+            if isinstance(event, dict)
+            and event.get("event") == "MISSION_ACCEPTANCE_CRITERIA_RECORDED"
+            and str(event.get("mission_id")) == str(mission.get("id"))
+        ]
+        if len(acceptance_events) != 1:
+            errors.append("Mission acceptance criteria evidence is missing or duplicated.")
+        else:
+            recorded = acceptance_events[0].get("criteria", {})
+            if set(recorded) != criteria_keys or any(
+                not isinstance(recorded.get(key), dict)
+                or recorded[key].get("status") != "VERIFIED"
+                for key in criteria_keys
+            ):
+                errors.append("Recorded mission acceptance criteria are invalid.")
+
+        technical_plan = (
+            catalog_active.get("technical_stage_plan")
+            if isinstance(catalog_active, dict) else None
+        )
+        if not isinstance(technical_plan, dict) or technical_plan.get("status") != "APPROVED":
+            errors.append("Approved technical plan is missing.")
+        else:
+            try:
+                plan_stages = _validate_technical_stage_plan(technical_plan.get("stages"))
+                for item in plan_stages:
+                    matches = [
+                        stage for stage in catalog_stages
+                        if isinstance(stage, dict) and stage.get("id") == item["id"]
+                    ]
+                    expected_status = next(
+                        (stage.get("status") for stage in technical_plan["stages"]
+                         if isinstance(stage, dict) and stage.get("id") == item["id"]),
+                        None,
+                    )
+                    if len(matches) != 1 or matches[0].get("status") != expected_status:
+                        errors.append(f"Closed technical plan stage mismatch: {item['id']}")
+                    if expected_status != "COMPLETED":
+                        errors.append(f"Technical plan stage is not completed: {item['id']}")
+            except (ValueError, TypeError) as exc:
+                errors.append(f"Closed technical plan is invalid: {exc}")
+
+        action = state.get("next_action")
+        if not isinstance(action, dict) or action.get("status") != "COMPLETED":
+            errors.append("Closed mission next_action is not marked COMPLETED.")
+
+    else:
+        errors.append(f"Unsupported mission status: {status}")
+
+    return errors, state, events
+
+
+def command_close_mission(args):
+    errors, state, events = verify()
+    if errors:
+        print("MISSION CLOSURE BLOCKED: workflow verification failed")
+        for error in errors:
+            print("BLOCKER:", error)
+        return 1
+
+    approval = (args.approval or "").strip()
+    if not approval:
+        print("MISSION CLOSURE BLOCKED: explicit approval text is required")
+        return 1
+
+    mission = state["active_mission"]
+    mission_id = mission.get("id")
+    final_id = "FINAL_ASSESSMENT_MISSION_APPROVAL"
+
+    if (
+        str(mission_id) != "1"
+        or mission.get("status") != "ACTIVE"
+        or mission.get("current_stage") != final_id
+        or mission.get("closure_approved") is not False
+    ):
+        print("MISSION CLOSURE BLOCKED: mission is not in the approved final state")
+        return 1
+
+    criteria_keys = {
+        "core_components_implemented",
+        "central_uvi_and_database_integration",
+        "value_calculations_and_transaction_records",
+        "idempotency_and_duplicate_handling",
+        "approved_supply_and_release_rules",
+        "relevant_tests",
+        "documentation_and_release_readiness",
+    }
+    criteria = mission.get("acceptance_criteria", {})
+    if (
+        not isinstance(criteria, dict)
+        or set(criteria) != criteria_keys | {"user_closure_approval"}
+        or any(criteria.get(key) != "VERIFIED" for key in criteria_keys)
+        or criteria.get("user_closure_approval") != "PENDING"
+    ):
+        print("MISSION CLOSURE BLOCKED: acceptance criteria are incomplete")
+        return 1
+
+    catalog = load_catalog()
+    catalog_mission = next(
+        (item for item in catalog.get("missions", [])
+         if str(item.get("id")) == str(mission_id)),
+        None,
+    )
+    if not isinstance(catalog_mission, dict):
+        print("MISSION CLOSURE BLOCKED: catalog mission is missing")
+        return 1
+
+    stages = catalog_mission.get("stages", [])
+    final_matches = [
+        item for item in stages
+        if isinstance(item, dict) and item.get("id") == final_id
+    ]
+    if len(final_matches) != 1 or final_matches[0].get("status") != "ACTIVE":
+        print("MISSION CLOSURE BLOCKED: final stage is not uniquely ACTIVE")
+        return 1
+
+    evidence_events = [
+        event for event in events
+        if isinstance(event, dict)
+        and event.get("event") == "WORKFLOW_STAGE_ACCEPTANCE_EVIDENCE_RECORDED"
+        and str(event.get("mission_id")) == str(mission_id)
+        and event.get("stage_id") == final_id
+    ]
+    if len(evidence_events) != 1:
+        print("MISSION CLOSURE BLOCKED: exactly one final-stage evidence event is required")
+        return 1
+
+    expected_evidence = final_matches[0].get("acceptance", [])
+    evidence = evidence_events[0].get("acceptance_evidence")
+    if (
+        not isinstance(evidence, list)
+        or len(evidence) != len(expected_evidence)
+        or any(
+            not isinstance(item, dict)
+            or item.get("criterion") != criterion
+            or not isinstance(item.get("evidence"), str)
+            or not item["evidence"].strip()
+            for criterion, item in zip(expected_evidence, evidence)
+        )
+    ):
+        print("MISSION CLOSURE BLOCKED: final-stage evidence is incomplete")
+        return 1
+
+    criteria_events = [
+        event for event in events
+        if isinstance(event, dict)
+        and event.get("event") == "MISSION_ACCEPTANCE_CRITERIA_RECORDED"
+        and str(event.get("mission_id")) == str(mission_id)
+    ]
+    if len(criteria_events) != 1:
+        print("MISSION CLOSURE BLOCKED: exactly one criteria record is required")
+        return 1
+
+    recorded = criteria_events[0].get("criteria", {})
+    if set(recorded) != criteria_keys or any(
+        not isinstance(recorded.get(key), dict)
+        or recorded[key].get("status") != "VERIFIED"
+        or not str(recorded[key].get("evidence", "")).strip()
+        or not isinstance(recorded[key].get("sources"), list)
+        or not recorded[key]["sources"]
+        for key in criteria_keys
+    ):
+        print("MISSION CLOSURE BLOCKED: recorded criteria evidence is invalid")
+        return 1
+
+    remediation_records = _remediation_records(events, mission_id)
+    blockers = [
+        item for item in remediation_records.values()
+        if item.get("stage_id") == final_id
+        and item.get("required", True) is True
+        and item.get("status") != "CLOSED"
+    ]
+    if blockers:
+        print("MISSION CLOSURE BLOCKED: required final-stage remediation remains open")
+        for item in blockers:
+            print("BLOCKER:", item.get("id"), "|", item.get("status"))
+        return 1
+
+    try:
+        original_history = HISTORY_FILE.read_bytes()
+        if original_history and not original_history.endswith(b"\n"):
+            print("MISSION CLOSURE BLOCKED: history has an incomplete final line")
+            return 1
+
+        updated_state = json.loads(json.dumps(state))
+        updated_catalog = json.loads(json.dumps(catalog))
+        updated_mission = updated_state["active_mission"]
+        updated_catalog_mission = next(
+            item for item in updated_catalog["missions"]
+            if str(item.get("id")) == str(mission_id)
+        )
+
+        updated_mission["status"] = "CLOSED"
+        updated_mission["closure_approved"] = True
+        updated_mission["acceptance_criteria"]["user_closure_approval"] = "APPROVED"
+
+        final_stage = next(
+            item for item in updated_catalog_mission["stages"]
+            if item.get("id") == final_id
+        )
+        final_stage["status"] = "COMPLETED"
+
+        plan = updated_catalog_mission.get("technical_stage_plan")
+        if not isinstance(plan, dict) or plan.get("status") != "APPROVED":
+            print("MISSION CLOSURE BLOCKED: approved technical plan is missing")
+            return 1
+        for plan_stage in plan.get("stages", []):
+            if isinstance(plan_stage, dict):
+                plan_stage["status"] = "COMPLETED"
+
+        updated_catalog_mission["status"] = "CLOSED"
+        updated_state["next_action"] = {
+            "id": final_id,
+            "description": "Mission 1 closed with documented release limitations.",
+            "status": "COMPLETED",
+        }
+
+        timestamp = datetime.now(timezone.utc).isoformat()
+        history_events = [
+            {
+                "timestamp": timestamp,
+                "event": "WORKFLOW_STAGE_ACCEPTED",
+                "mission_id": mission_id,
+                "stage_id": final_id,
+                "stage_status": "COMPLETED",
+                "approval": "USER_EXPLICIT_APPROVAL",
+                "approval_text": approval,
+            },
+            {
+                "timestamp": timestamp,
+                "event": "MISSION_CLOSED",
+                "mission_id": mission_id,
+                "stage_id": final_id,
+                "approval": "USER_EXPLICIT_APPROVAL",
+                "approval_text": approval,
+                "closure_evidence": "Seven acceptance criteria VERIFIED; final-stage evidence validated; required final-stage remediations closed.",
+                "scope_note": "Mission 1 technical closure only; not public deployment approval.",
+                "release_limitations": {
+                    "public_deployment": "NOT_VERIFIED",
+                    "telegram_authentication": "NOT_CONFIGURED",
+                    "production_outbox_destination": "DEFERRED",
+                    "price_validity_interval_source": "DEFERRED",
+                    "independent_valuation_authenticity": "NOT_VERIFIED",
+                    "local_api_health": "VERIFIED_HTTP_200",
+                },
+                "mission_status": "CLOSED",
+                "closure_approved": True,
+            },
+        ]
+
+        updated_history = original_history + "".join(
+            json.dumps(event, ensure_ascii=False) + "\n"
+            for event in history_events
+        ).encode("utf-8")
+
+        _write_files_transactionally({
+            HISTORY_FILE: updated_history,
+            CATALOG_FILE: (
+                json.dumps(updated_catalog, ensure_ascii=False, indent=2) + "\n"
+            ).encode("utf-8"),
+            STATE_FILE: (
+                json.dumps(updated_state, ensure_ascii=False, indent=2) + "\n"
+            ).encode("utf-8"),
+        })
+
+    except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
+        print(f"MISSION CLOSURE FAILED: {exc}")
+        return 1
+
+    print("MISSION CLOSURE: SUCCESS")
+    print("MISSION STATUS: CLOSED")
+    print("USER CLOSURE APPROVAL: APPROVED")
+    print("PUBLIC DEPLOYMENT: NOT VERIFIED")
+    print("DEFERRED ITEMS: PRESERVED")
+    return 0
+
+
+    errors = []
+
+    for path in (MISSION_FILE, STATE_FILE, HISTORY_FILE, CATALOG_FILE):
+        if not path.is_file():
+            errors.append(f"Missing required file: {path.name}")
+
+    if errors:
+        return errors, None, []
+
+    try:
+        state = load_state()
     except (OSError, json.JSONDecodeError) as exc:
         errors.append(f"Cannot read workflow state: {exc}")
         return errors, None, []
@@ -277,6 +750,201 @@ def command_show_mission(args):
     return 0
 
 
+
+
+
+ACCEPTANCE_CRITERIA_KEYS = (
+    "core_components_implemented",
+    "central_uvi_and_database_integration",
+    "value_calculations_and_transaction_records",
+    "idempotency_and_duplicate_handling",
+    "approved_supply_and_release_rules",
+    "relevant_tests",
+    "documentation_and_release_readiness",
+)
+
+
+def command_record_acceptance_criteria(args):
+    errors, state, events = verify()
+    if errors or state is None:
+        print("ACCEPTANCE CRITERIA RECORDING: BLOCKED")
+        for error in errors:
+            print("ERROR:", error)
+        return 1
+
+    mission = state.get("active_mission", {})
+    if (
+        str(mission.get("id")) != "1"
+        or mission.get("status") != "ACTIVE"
+        or mission.get("current_stage") != "FINAL_ASSESSMENT_MISSION_APPROVAL"
+        or mission.get("closure_approved") is not False
+    ):
+        print("ACCEPTANCE CRITERIA RECORDING: mission state is not eligible")
+        return 1
+
+    if any(
+        isinstance(event, dict)
+        and event.get("event") == "MISSION_ACCEPTANCE_CRITERIA_RECORDED"
+        and str(event.get("mission_id")) == "1"
+        for event in events
+    ):
+        print("ACCEPTANCE CRITERIA RECORDING: already recorded; update not allowed")
+        return 1
+
+    try:
+        submitted = json.loads(args.criteria)
+    except (json.JSONDecodeError, TypeError) as exc:
+        print(f"INVALID CRITERIA JSON: {exc}")
+        return 1
+
+    if not isinstance(submitted, dict) or set(submitted) != set(ACCEPTANCE_CRITERIA_KEYS):
+        print("INVALID CRITERIA: exactly the seven approved criterion keys are required")
+        return 1
+
+    current = mission.get("acceptance_criteria")
+    if not isinstance(current, dict):
+        print("INVALID STATE: acceptance_criteria must be an object")
+        return 1
+
+    if set(current) != set(ACCEPTANCE_CRITERIA_KEYS) | {"user_closure_approval"}:
+        print("INVALID STATE: unexpected acceptance criteria structure")
+        return 1
+
+    if current.get("user_closure_approval") != "PENDING":
+        print("BLOCKED: user closure approval must remain PENDING")
+        return 1
+
+    recorded = {}
+    for key in ACCEPTANCE_CRITERIA_KEYS:
+        item = submitted[key]
+        if not isinstance(item, dict):
+            print(f"INVALID CRITERION: {key} must be an object")
+            return 1
+
+        status = item.get("status")
+        evidence = item.get("evidence")
+        sources = item.get("sources")
+
+        if status not in ("VERIFIED", "UNKNOWN"):
+            print(f"INVALID STATUS: {key} must be VERIFIED or UNKNOWN")
+            return 1
+        if not isinstance(evidence, str) or not evidence.strip():
+            print(f"INVALID EVIDENCE: {key} requires non-empty evidence")
+            return 1
+        if not isinstance(sources, list) or not sources:
+            print(f"INVALID SOURCES: {key} requires at least one history reference")
+            return 1
+
+        validated_sources = []
+        for source in sources:
+            if not isinstance(source, dict):
+                print(f"INVALID SOURCE: {key} contains a non-object reference")
+                return 1
+
+            event_name = source.get("event")
+            timestamp = source.get("timestamp")
+            stage_id = source.get("stage_id")
+            remediation_id = source.get("remediation_id")
+
+            common_valid = all(
+                isinstance(value, str) and value.strip()
+                for value in (event_name, timestamp)
+            )
+            stage_valid = (
+                isinstance(stage_id, str)
+                and bool(stage_id.strip())
+                and remediation_id is None
+            )
+            remediation_valid = (
+                isinstance(remediation_id, str)
+                and bool(remediation_id.strip())
+                and stage_id is None
+            )
+
+            if not common_valid or not (stage_valid or remediation_valid):
+                print(
+                    f"INVALID SOURCE: {key} requires event, timestamp, "
+                    "and exactly one of stage_id or remediation_id"
+                )
+                return 1
+
+            identity_field = "stage_id" if stage_valid else "remediation_id"
+            identity_value = stage_id if stage_valid else remediation_id
+
+            matches = [
+                event for event in events
+                if isinstance(event, dict)
+                and event.get("event") == event_name
+                and event.get("timestamp") == timestamp
+                and event.get(identity_field) == identity_value
+                and str(event.get("mission_id")) == "1"
+            ]
+            if len(matches) != 1:
+                print(
+                    f"INVALID SOURCE: {key} reference does not match "
+                    "exactly one history event"
+                )
+                return 1
+
+            validated_source = {
+                "event": event_name,
+                "timestamp": timestamp,
+                identity_field: identity_value,
+            }
+            validated_sources.append(validated_source)
+
+        recorded[key] = {
+            "status": status,
+            "evidence": evidence.strip(),
+            "sources": validated_sources,
+        }
+
+    try:
+        original_state = STATE_FILE.read_bytes()
+        original_history = HISTORY_FILE.read_bytes()
+        if original_history and not original_history.endswith(b"\n"):
+            print("ACCEPTANCE CRITERIA RECORDING: history has an incomplete final line")
+            return 1
+
+        updated_state = json.loads(original_state.decode("utf-8"))
+        updated_mission = updated_state["active_mission"]
+        updated_mission["acceptance_criteria"].update({
+            key: recorded[key]["status"] for key in ACCEPTANCE_CRITERIA_KEYS
+        })
+
+        event = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "event": "MISSION_ACCEPTANCE_CRITERIA_RECORDED",
+            "mission_id": updated_mission["id"],
+            "stage_id": "FINAL_ASSESSMENT_MISSION_APPROVAL",
+            "criteria": recorded,
+            "user_closure_approval": "PENDING",
+            "mission_status": "ACTIVE",
+            "closure_approved": False,
+        }
+
+        updated_history = original_history + (
+            json.dumps(event, ensure_ascii=False) + "\n"
+        ).encode("utf-8")
+        updated_state_bytes = (
+            json.dumps(updated_state, ensure_ascii=False, indent=2) + "\n"
+        ).encode("utf-8")
+
+        _write_files_transactionally({
+            STATE_FILE: updated_state_bytes,
+            HISTORY_FILE: updated_history,
+        })
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError) as exc:
+        print(f"ACCEPTANCE CRITERIA RECORDING FAILED: {exc}")
+        return 1
+
+    print("ACCEPTANCE CRITERIA RECORDING: SUCCESS")
+    for key in ACCEPTANCE_CRITERIA_KEYS:
+        print(f"{key}: {recorded[key]['status']}")
+    print("USER CLOSURE APPROVAL: PENDING")
+    print("MISSION STATUS: ACTIVE")
+    print("CLOSURE APPROVED: False")
+    return 0
 
 
 def command_record_stage_evidence(args):
@@ -1593,6 +2261,17 @@ def main():
     )
     evidence_parser.set_defaults(handler=command_record_stage_evidence)
 
+    criteria_parser = subparsers.add_parser(
+        "record-acceptance-criteria",
+        help="Record the seven mission acceptance criteria without closing the mission",
+    )
+    criteria_parser.add_argument(
+        "--criteria",
+        required=True,
+        help="JSON object containing all seven criteria, evidence and history sources",
+    )
+    criteria_parser.set_defaults(handler=command_record_acceptance_criteria)
+
     plan_parser = subparsers.add_parser(
         "record-technical-plan",
         help="Record the six-stage technical plan pending explicit approval",
@@ -1662,6 +2341,17 @@ def main():
         "--approval", required=True, help="Explicit user approval text"
     )
     accept_parser.set_defaults(handler=command_accept_stage)
+
+    close_parser = subparsers.add_parser(
+        "close-mission",
+        help="Close Mission 1 after validating final evidence and explicit approval",
+    )
+    close_parser.add_argument(
+        "--approval",
+        required=True,
+        help="Explicit user approval text accepting documented release limitations",
+    )
+    close_parser.set_defaults(handler=command_close_mission)
 
     args = parser.parse_args()
     try:

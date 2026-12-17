@@ -129,6 +129,7 @@ class NativeLedgerEngine:
                 release_issuance_write_handler=getattr(storage, "insert_release_issuance", None),
                 release_stage_write_handler=getattr(storage, "set_release_stage_issued_amount", None),
                 ledger_state_read_handler=getattr(storage, "load_ledger_state", None),
+                balance_projection_rebuild_handler=getattr(storage, "rebuild_balance_projection", None),
                 balance_delete_handler=getattr(storage, "delete_balance", None),
                 ledger_meta_write_handler=getattr(storage, "set_ledger_meta", None),
                 operation_insert_handler=getattr(storage, "insert_operation", None),
@@ -198,6 +199,8 @@ class NativeLedgerEngine:
             request.operation_id,
             request.recipient,
             request.amount_base_units,
+            request.requested_value,
+            request.requested_unit_code,
         )
         storage.set_balance(request.recipient, balance_after)
 
@@ -206,6 +209,8 @@ class NativeLedgerEngine:
             recipient=request.recipient,
             amount_base_units=request.amount_base_units,
             balance_after=balance_after,
+            requested_value=request.requested_value,
+            requested_unit_code=request.requested_unit_code,
         )
 
     def _transfer(self, storage, request):
@@ -225,12 +230,25 @@ class NativeLedgerEngine:
         recipient_after = recipient_balance + request.amount_base_units
 
         storage.insert_operation(request.operation_id, "TRANSFER")
-        storage.insert_transfer(
-            request.operation_id,
-            request.sender,
-            request.recipient,
-            request.amount_base_units,
-        )
+        if (
+            request.requested_value is None
+            and request.requested_unit_code is None
+        ):
+            storage.insert_transfer(
+                request.operation_id,
+                request.sender,
+                request.recipient,
+                request.amount_base_units,
+            )
+        else:
+            storage.insert_transfer(
+                request.operation_id,
+                request.sender,
+                request.recipient,
+                request.amount_base_units,
+                request.requested_value,
+                request.requested_unit_code,
+            )
         storage.set_balance(request.sender, sender_after)
         storage.set_balance(request.recipient, recipient_after)
 
@@ -241,6 +259,8 @@ class NativeLedgerEngine:
             amount_base_units=request.amount_base_units,
             sender_balance_after=sender_after,
             recipient_balance_after=recipient_after,
+            requested_value=request.requested_value,
+            requested_unit_code=request.requested_unit_code,
         )
 
     def _compensate(self, storage, request):
@@ -336,6 +356,11 @@ class NativeLedgerEngine:
             recipient_balance_after=recipient_balance_after,
             fee_recipient_balance_after=fee_recipient_balance_after,
         )
+
+    def rebuild_balance_projection(self):
+        """Atomically rebuild the mutable balance projection."""
+        with self.transaction(immediate=True) as transaction:
+            return transaction.rebuild_balance_projection()
 
     def transfer_with_fee(self, request):
         """Execute through the official transaction operation contract."""

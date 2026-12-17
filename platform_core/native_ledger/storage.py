@@ -54,12 +54,23 @@ class StorageTransaction(Protocol):
         self, operation_id: str, operation_type: str = "TRANSFER"
     ) -> None: ...
     def insert_issuance(
-        self, tx_id: str, recipient: str, amount: int
+        self, tx_id: str, recipient: str, amount: int,
+        requested_value: Optional[str] = None,
+        requested_unit_code: Optional[str] = None,
+        pricing_decision_at: Optional[str] = None,
+        price_valid_from: Optional[str] = None,
+        price_valid_until: Optional[str] = None,
+        executed_at: Optional[str] = None,
     ) -> None: ...
     def set_balance(self, account: str, amount: int) -> None: ...
     def insert_transfer(
-        self, operation_id: str, sender: str,
-        recipient: str, amount: int,
+        self, operation_id: str, sender: str, recipient: str, amount: int,
+        requested_value: Optional[str] = None,
+        requested_unit_code: Optional[str] = None,
+        pricing_decision_at: Optional[str] = None,
+        price_valid_from: Optional[str] = None,
+        price_valid_until: Optional[str] = None,
+        executed_at: Optional[str] = None,
     ) -> None: ...
     def insert_fee_payment(self, values: tuple) -> None: ...
     def insert_activity_record(self, request: ActivityRecordRequest) -> ActivityRecord: ...
@@ -332,6 +343,125 @@ class SQLiteStorageTransaction:
             "reason": row[2],
         }
 
+    def rebuild_balance_projection(self):
+        """Rebuild balances exclusively from immutable Native Ledger records."""
+        balances = {}
+        transfers = {}
+
+        def parse_amount(value, field, allow_zero=False):
+            if isinstance(value, bool):
+                raise ValueError(f"invalid {field}")
+            if isinstance(value, int):
+                amount = value
+            elif isinstance(value, str) and value.isascii() and value.isdigit():
+                amount = int(value)
+            else:
+                raise ValueError(f"invalid {field}")
+            if amount < 0 or (amount == 0 and not allow_zero):
+                raise ValueError(f"invalid {field}")
+            return amount
+
+        def apply(account, delta):
+            if not isinstance(account, str) or not account.strip():
+                raise ValueError("invalid ledger account in source records")
+            balances[account] = balances.get(account, 0) + delta
+
+        issuance_rows = self.__connection.execute(
+            "SELECT tx_id, recipient, amount FROM ledger_issuances"
+        ).fetchall()
+
+        transfer_rows = self.__connection.execute(
+            "SELECT tx_id, sender, recipient, amount FROM ledger_transfers"
+        ).fetchall()
+
+        fee_rows = self.__connection.execute(
+            """SELECT tx_id, payer, transfer_recipient,
+                      fee_recipient, fee_base_units
+               FROM ledger_fee_payments"""
+        ).fetchall()
+
+        compensation_rows = self.__connection.execute(
+            """SELECT original_operation_id
+               FROM ledger_compensations"""
+        ).fetchall()
+
+        operation_ids = set()
+
+        for tx_id, recipient, raw_amount in issuance_rows:
+            if not isinstance(tx_id, str) or not tx_id.strip():
+                raise ValueError("invalid issuance operation ID")
+            if tx_id in operation_ids:
+                raise ValueError("duplicate source operation ID")
+            operation_ids.add(tx_id)
+            amount = parse_amount(raw_amount, "issuance amount")
+            apply(recipient, amount)
+
+        for tx_id, sender, recipient, raw_amount in transfer_rows:
+            if not isinstance(tx_id, str) or not tx_id.strip():
+                raise ValueError("invalid transfer operation ID")
+            if tx_id in operation_ids:
+                raise ValueError("duplicate source operation ID")
+            operation_ids.add(tx_id)
+            amount = parse_amount(raw_amount, "transfer amount")
+            transfers[tx_id] = (sender, recipient, amount)
+            apply(sender, -amount)
+            apply(recipient, amount)
+
+        fees = {}
+        for tx_id, payer, transfer_recipient, fee_recipient, raw_fee in fee_rows:
+            if tx_id not in transfers:
+                raise ValueError("fee record has no matching transfer")
+            sender, recipient, _ = transfers[tx_id]
+            if payer != sender or transfer_recipient != recipient:
+                raise ValueError("fee record does not match its transfer")
+            if tx_id in fees:
+                raise ValueError("duplicate fee record")
+            fee = parse_amount(raw_fee, "fee amount", allow_zero=True)
+            fees[tx_id] = (payer, fee_recipient, fee)
+            apply(payer, -fee)
+            apply(fee_recipient, fee)
+
+        compensated = set()
+        for (original_operation_id,) in compensation_rows:
+            if original_operation_id in compensated:
+                raise ValueError("duplicate compensation for original transfer")
+            original = transfers.get(original_operation_id)
+            if original is None:
+                raise ValueError("compensation has no matching transfer")
+            compensated.add(original_operation_id)
+
+            sender, recipient, amount = original
+            apply(sender, amount)
+            apply(recipient, -amount)
+
+            fee_data = fees.get(original_operation_id)
+            if fee_data is not None:
+                payer, fee_recipient, fee = fee_data
+                apply(payer, fee)
+                apply(fee_recipient, -fee)
+
+        negative_accounts = [
+            account for account, amount in balances.items() if amount < 0
+        ]
+        if negative_accounts:
+            raise ValueError("source records produce negative projected balances")
+
+        # Replace the entire mutable projection inside the caller's transaction.
+        self.__connection.execute("DELETE FROM ledger_balances")
+        for account in sorted(balances):
+            self.__connection.execute(
+                """INSERT INTO ledger_balances(account, amount)
+                   VALUES (?, ?)""",
+                (account, str(balances[account])),
+            )
+
+        return {
+            "account_count": len(balances),
+            "balances": tuple(
+                (account, balances[account]) for account in sorted(balances)
+            ),
+        }
+
     def get_balance(self, account):
         row = self.__connection.execute(
             "SELECT amount FROM ledger_balances WHERE account = ?",
@@ -357,12 +487,34 @@ class SQLiteStorageTransaction:
         if operation_type not in ("TRANSFER", "ISSUANCE"):
             raise ValueError("unsupported ledger operation type")
 
+        temporal_names = (
+            "pricing_decision_at",
+            "price_valid_from",
+            "price_valid_until",
+            "executed_at",
+        )
+
+        def temporal_select(table):
+            columns = {
+                row[1] for row in self.__connection.execute(
+                    f"PRAGMA table_info({table})"
+                ).fetchall()
+            }
+            return ", ".join(
+                name if name in columns else f"NULL AS {name}"
+                for name in temporal_names
+            )
+
         transfers = self.__connection.execute(
-            "SELECT sender, recipient, amount FROM ledger_transfers WHERE tx_id = ?",
+            f"""SELECT sender, recipient, amount, requested_value,
+                       requested_unit_code, {temporal_select("ledger_transfers")}
+                FROM ledger_transfers WHERE tx_id = ?""",
             (operation_id,),
         ).fetchall()
         issuances = self.__connection.execute(
-            "SELECT recipient, amount FROM ledger_issuances WHERE tx_id = ?",
+            f"""SELECT recipient, amount, requested_value,
+                       requested_unit_code, {temporal_select("ledger_issuances")}
+                FROM ledger_issuances WHERE tx_id = ?""",
             (operation_id,),
         ).fetchall()
         fees = self.__connection.execute(
@@ -376,6 +528,16 @@ class SQLiteStorageTransaction:
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"inconsistent transaction: invalid {name}")
             return value
+
+        def require_requested_metadata(value, unit_code):
+            if (value is None) != (unit_code is None):
+                raise ValueError(
+                    "inconsistent transaction: incomplete requested metadata"
+                )
+            if value is not None:
+                require_text("requested_value", value)
+                require_text("requested_unit_code", unit_code)
+            return value, unit_code
 
         def require_integer(name, value, positive=False):
             try:
@@ -402,7 +564,14 @@ class SQLiteStorageTransaction:
             if len(issuances) != 1 or transfers or fees:
                 raise ValueError("inconsistent issuance record")
 
-            recipient, amount = issuances[0]
+            (
+                recipient, amount, requested_value, requested_unit_code,
+                pricing_decision_at, price_valid_from,
+                price_valid_until, executed_at,
+            ) = issuances[0]
+            requested_value, requested_unit_code = require_requested_metadata(
+                requested_value, requested_unit_code
+            )
             return {
                 "operation_id": operation_id,
                 "operation_type": "ISSUANCE",
@@ -411,13 +580,26 @@ class SQLiteStorageTransaction:
                 "amount_base_units": require_integer(
                     "amount_base_units", amount, positive=True
                 ),
+                "requested_value": requested_value,
+                "requested_unit_code": requested_unit_code,
+                "pricing_decision_at": pricing_decision_at,
+                "price_valid_from": price_valid_from,
+                "price_valid_until": price_valid_until,
+                "executed_at": executed_at,
                 "fee_details": None,
             }
 
         if len(transfers) != 1 or issuances or len(fees) > 1:
             raise ValueError("inconsistent transfer record")
 
-        sender, recipient, amount = transfers[0]
+        (
+            sender, recipient, amount, requested_value, requested_unit_code,
+            pricing_decision_at, price_valid_from,
+            price_valid_until, executed_at,
+        ) = transfers[0]
+        requested_value, requested_unit_code = require_requested_metadata(
+            requested_value, requested_unit_code
+        )
         sender = require_text("sender", sender)
         recipient = require_text("recipient", recipient)
         if sender == recipient:
@@ -463,6 +645,12 @@ class SQLiteStorageTransaction:
             "amount_base_units": require_integer(
                 "amount_base_units", amount, positive=True
             ),
+            "requested_value": requested_value,
+            "requested_unit_code": requested_unit_code,
+            "pricing_decision_at": pricing_decision_at,
+            "price_valid_from": price_valid_from,
+            "price_valid_until": price_valid_until,
+            "executed_at": executed_at,
             "fee_details": fee_details,
         }
 
@@ -542,13 +730,45 @@ class SQLiteStorageTransaction:
             "SELECT account, amount FROM ledger_balances"
         ).fetchall()
 
-        transfers = self.__connection.execute(
-            "SELECT tx_id, sender, recipient, amount FROM ledger_transfers"
-        ).fetchall()
+        temporal_columns = (
+            "pricing_decision_at",
+            "price_valid_from",
+            "price_valid_until",
+            "executed_at",
+        )
 
-        issuances = self.__connection.execute(
-            "SELECT tx_id, recipient, amount FROM ledger_issuances"
-        ).fetchall()
+        def load_operation_records(table, base_columns):
+            available = {
+                row[1]
+                for row in self.__connection.execute(
+                    f"PRAGMA table_info({table})"
+                ).fetchall()
+            }
+            selected = list(base_columns)
+            selected.extend(
+                name if name in available else f"NULL AS {name}"
+                for name in temporal_columns
+            )
+            query = (
+                f"SELECT {', '.join(selected)} FROM {table}"
+            )
+            return self.__connection.execute(query).fetchall()
+
+        transfers = load_operation_records(
+            "ledger_transfers",
+            (
+                "tx_id", "sender", "recipient", "amount",
+                "requested_value", "requested_unit_code",
+            ),
+        )
+
+        issuances = load_operation_records(
+            "ledger_issuances",
+            (
+                "tx_id", "recipient", "amount",
+                "requested_value", "requested_unit_code",
+            ),
+        )
 
         fee_payments = self.__connection.execute(
             """
@@ -592,13 +812,77 @@ class SQLiteStorageTransaction:
             (operation_id, operation_type),
         )
 
-    def insert_issuance(self, tx_id, recipient, amount):
+    def _insert_operation_record(
+        self, table, base_columns, base_values,
+        requested_value, requested_unit_code,
+        pricing_decision_at, price_valid_from,
+        price_valid_until, executed_at,
+    ):
+        if (requested_value is None) != (requested_unit_code is None):
+            raise ValueError(
+                "requested value and unit code must be provided together"
+            )
+
+        temporal_values = {
+            "pricing_decision_at": pricing_decision_at,
+            "price_valid_from": price_valid_from,
+            "price_valid_until": price_valid_until,
+            "executed_at": executed_at,
+        }
+
+        columns = {
+            row[1] for row in self.__connection.execute(
+                f"PRAGMA table_info({table})"
+            ).fetchall()
+        }
+
+        requested_columns = ("requested_value", "requested_unit_code")
+        has_requested = set(requested_columns).issubset(columns)
+
+        if requested_value is not None and not has_requested:
+            raise RuntimeError(
+                f"Legacy {table} schema cannot persist AD008 metadata"
+            )
+
+        for name, value in temporal_values.items():
+            if value is not None and name not in columns:
+                raise RuntimeError(
+                    f"Legacy {table} schema cannot persist AD013 field: {name}"
+                )
+
+        insert_columns = list(base_columns)
+        insert_values = list(base_values)
+
+        if has_requested:
+            insert_columns.extend(requested_columns)
+            insert_values.extend((requested_value, requested_unit_code))
+
+        for name, value in temporal_values.items():
+            if name in columns:
+                insert_columns.append(name)
+                insert_values.append(value)
+
+        placeholders = ", ".join("?" for _ in insert_columns)
+        column_sql = ", ".join(insert_columns)
+
         self.__connection.execute(
-            """
-            INSERT INTO ledger_issuances (tx_id, recipient, amount)
-            VALUES (?, ?, ?)
-            """,
+            f"INSERT INTO {table} ({column_sql}) VALUES ({placeholders})",
+            tuple(insert_values),
+        )
+
+    def insert_issuance(
+        self, tx_id, recipient, amount,
+        requested_value=None, requested_unit_code=None,
+        pricing_decision_at=None, price_valid_from=None,
+        price_valid_until=None, executed_at=None,
+    ):
+        self._insert_operation_record(
+            "ledger_issuances",
+            ("tx_id", "recipient", "amount"),
             (tx_id, recipient, str(amount)),
+            requested_value, requested_unit_code,
+            pricing_decision_at, price_valid_from,
+            price_valid_until, executed_at,
         )
 
     def set_balance(self, account, amount):
@@ -612,14 +896,19 @@ class SQLiteStorageTransaction:
             (account, str(amount)),
         )
 
-    def insert_transfer(self, operation_id, sender, recipient, amount):
-        self.__connection.execute(
-            """
-            INSERT INTO ledger_transfers
-                (tx_id, sender, recipient, amount)
-            VALUES (?, ?, ?, ?)
-            """,
+    def insert_transfer(
+        self, operation_id, sender, recipient, amount,
+        requested_value=None, requested_unit_code=None,
+        pricing_decision_at=None, price_valid_from=None,
+        price_valid_until=None, executed_at=None,
+    ):
+        self._insert_operation_record(
+            "ledger_transfers",
+            ("tx_id", "sender", "recipient", "amount"),
             (operation_id, sender, recipient, str(amount)),
+            requested_value, requested_unit_code,
+            pricing_decision_at, price_valid_from,
+            price_valid_until, executed_at,
         )
 
     def insert_fee_payment(self, values):
@@ -782,6 +1071,15 @@ class SQLiteStorageBackend:
                 "timestamp": "TEXT",
                 "metadata_json": "TEXT",
             },
+            "ledger_operations": {
+                "tx_id": "TEXT",
+                "operation_type": "TEXT",
+            },
+            "ledger_compensations": {
+                "compensation_operation_id": "TEXT",
+                "original_operation_id": "TEXT",
+                "reason": "TEXT",
+            },
             "ledger_outbox": {
                 "tracking_id": "TEXT",
                 "operation_id": "TEXT",
@@ -818,6 +1116,57 @@ class SQLiteStorageBackend:
                         f"incompatible persistent ledger schema: "
                         f"{table}.{column} must be {expected_type}"
                     )
+
+        operation_info = connection.execute(
+            "PRAGMA table_info(ledger_operations)"
+        ).fetchall()
+        compensation_info = connection.execute(
+            "PRAGMA table_info(ledger_compensations)"
+        ).fetchall()
+
+        operation_pk = {
+            row[1] for row in operation_info if row[5] == 1
+        }
+        compensation_pk = {
+            row[1] for row in compensation_info if row[5] == 1
+        }
+        if operation_pk != {"tx_id"}:
+            raise ValueError("incompatible ledger_operations primary key")
+        if compensation_pk != {"compensation_operation_id"}:
+            raise ValueError("incompatible ledger_compensations primary key")
+
+        unique_original = False
+        for index in connection.execute(
+            "PRAGMA index_list(ledger_compensations)"
+        ).fetchall():
+            if not index[2]:
+                continue
+            columns = [
+                row[2] for row in connection.execute(
+                    f"PRAGMA index_info({index[1]})"
+                ).fetchall()
+            ]
+            if columns == ["original_operation_id"]:
+                unique_original = True
+                break
+
+        if not unique_original:
+            raise ValueError(
+                "ledger_compensations.original_operation_id must be unique"
+            )
+
+        foreign_keys = connection.execute(
+            "PRAGMA foreign_key_list(ledger_compensations)"
+        ).fetchall()
+        if not any(
+            row[2] == "ledger_operations"
+            and row[3] == "original_operation_id"
+            and row[4] == "tx_id"
+            for row in foreign_keys
+        ):
+            raise ValueError(
+                "ledger_compensations original_operation_id foreign key is missing"
+            )
     @contextmanager
     def begin(self, immediate=True):
         pooled_connection = self.__engine.raw_connection()

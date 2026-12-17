@@ -23,6 +23,7 @@ class LedgerTransaction:
         release_issuance_write_handler=None,
         release_stage_write_handler=None,
         ledger_state_read_handler=None,
+        balance_projection_rebuild_handler=None,
         balance_delete_handler=None,
         ledger_meta_write_handler=None,
         operation_insert_handler=None,
@@ -53,6 +54,7 @@ class LedgerTransaction:
         self._release_issuance_write_handler = release_issuance_write_handler
         self._release_stage_write_handler = release_stage_write_handler
         self._ledger_state_read_handler = ledger_state_read_handler
+        self._balance_projection_rebuild_handler = balance_projection_rebuild_handler
         self._balance_delete_handler = balance_delete_handler
         self._ledger_meta_write_handler = ledger_meta_write_handler
         self._operation_insert_handler = operation_insert_handler
@@ -157,6 +159,12 @@ class LedgerTransaction:
             raise RuntimeError("ledger transaction read is unavailable")
         return self._transaction_read_handler(operation_id)
 
+    def rebuild_balance_projection(self):
+        self._require_active()
+        if not callable(self._balance_projection_rebuild_handler):
+            raise RuntimeError("balance projection rebuild is unavailable")
+        return self._balance_projection_rebuild_handler()
+
     def load_ledger_state(self):
         self._require_active()
         if not callable(self._ledger_state_read_handler):
@@ -211,7 +219,12 @@ class LedgerTransaction:
             raise RuntimeError('ledger operation insertion is unavailable')
         self._operation_insert_handler(operation_id, operation_type)
 
-    def insert_transfer(self, operation_id, sender, recipient, amount):
+    def insert_transfer(
+        self, operation_id, sender, recipient, amount,
+        requested_value=None, requested_unit_code=None,
+        pricing_decision_at=None, price_valid_from=None,
+        price_valid_until=None, executed_at=None,
+    ):
         self._require_active()
         for name, value in (('operation_id', operation_id), ('sender', sender), ('recipient', recipient)):
             if not isinstance(value, str) or not value.strip():
@@ -220,9 +233,19 @@ class LedgerTransaction:
             raise ValueError('amount must be a positive integer')
         if not callable(self._transfer_insert_handler):
             raise RuntimeError('ledger transfer insertion is unavailable')
-        self._transfer_insert_handler(operation_id, sender, recipient, amount)
+        self._transfer_insert_handler(
+            operation_id, sender, recipient, amount,
+            requested_value, requested_unit_code,
+            pricing_decision_at, price_valid_from,
+            price_valid_until, executed_at,
+        )
 
-    def insert_issuance(self, tx_id, recipient, amount):
+    def insert_issuance(
+        self, tx_id, recipient, amount,
+        requested_value=None, requested_unit_code=None,
+        pricing_decision_at=None, price_valid_from=None,
+        price_valid_until=None, executed_at=None,
+    ):
         self._require_active()
         for name, value in (('tx_id', tx_id), ('recipient', recipient)):
             if not isinstance(value, str) or not value.strip():
@@ -231,7 +254,12 @@ class LedgerTransaction:
             raise ValueError('amount must be a positive integer')
         if not callable(self._issuance_insert_handler):
             raise RuntimeError('ledger issuance insertion is unavailable')
-        self._issuance_insert_handler(tx_id, recipient, amount)
+        self._issuance_insert_handler(
+            tx_id, recipient, amount,
+            requested_value, requested_unit_code,
+            pricing_decision_at, price_valid_from,
+            price_valid_until, executed_at,
+        )
 
     def set_balance(self, account, amount):
         self._require_active()
@@ -388,6 +416,7 @@ class LedgerTransaction:
         self._release_issuance_write_handler = None
         self._release_stage_write_handler = None
         self._ledger_state_read_handler = None
+        self._balance_projection_rebuild_handler = None
         self._balance_delete_handler = None
         self._ledger_meta_write_handler = None
         self._operation_insert_handler = None

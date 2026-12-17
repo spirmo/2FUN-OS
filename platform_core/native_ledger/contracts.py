@@ -1,6 +1,7 @@
 """Backend-independent contracts for the OS-owned Native Ledger."""
 
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
 from typing import ContextManager, Optional, Protocol
 
@@ -8,6 +9,19 @@ from typing import ContextManager, Optional, Protocol
 def _require_text(name: str, value: str) -> None:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{name} must be a non-empty string")
+
+
+def _validate_optional_aware_timestamp(name: str, value: Optional[str]) -> None:
+    if value is None:
+        return
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a non-empty ISO-8601 timestamp")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a valid ISO-8601 timestamp") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError(f"{name} must include a timezone offset")
 
 
 def _require_positive_decimal(name: str, value: Decimal) -> None:
@@ -32,6 +46,14 @@ def _require_non_negative_decimal(name: str, value: Decimal) -> None:
         raise ValueError(f"{name} must be a Decimal")
     if not value.is_finite() or value < 0:
         raise ValueError(f"{name} must be finite and non-negative")
+
+
+def _validate_requested_metadata(requested_value, requested_unit_code):
+    if (requested_value is None) != (requested_unit_code is None):
+        raise ValueError("requested value and unit code must be provided together")
+    if requested_value is not None:
+        _require_text("requested_value", requested_value)
+        _require_text("requested_unit_code", requested_unit_code)
 
 
 @dataclass(frozen=True)
@@ -192,7 +214,7 @@ class FeePaymentRecord:
 
 @dataclass(frozen=True)
 class TransferWithFeeRequest:
-    """Atomic transfer and fee request using 2FUNC base units."""
+    """Atomic transfer and fee request using exact scaled integer base units representing Drika."""
 
     operation_id: str
     sender: str
@@ -224,15 +246,18 @@ class TransferWithFeeRequest:
 
 @dataclass(frozen=True)
 class NativeLedgerTransferRequest:
-    """Ordinary transfer request denominated in 2FUNC base units."""
+    """Ordinary transfer request denominated in Drika, represented internally as exact scaled integer base units."""
 
     operation_id: str
     sender: str
     recipient: str
     amount_base_units: int
+    requested_value: Optional[str] = None
+    requested_unit_code: Optional[str] = None
 
     def __post_init__(self):
         _require_text("operation_id", self.operation_id)
+        _validate_requested_metadata(self.requested_value, self.requested_unit_code)
         _require_text("sender", self.sender)
         _require_text("recipient", self.recipient)
         if self.sender == self.recipient:
@@ -250,9 +275,12 @@ class NativeLedgerTransferRecord:
     amount_base_units: int
     sender_balance_after: int
     recipient_balance_after: int
+    requested_value: Optional[str] = None
+    requested_unit_code: Optional[str] = None
 
     def __post_init__(self):
         _require_text("operation_id", self.operation_id)
+        _validate_requested_metadata(self.requested_value, self.requested_unit_code)
         _require_text("sender", self.sender)
         _require_text("recipient", self.recipient)
         if self.sender == self.recipient:
@@ -264,14 +292,17 @@ class NativeLedgerTransferRecord:
 
 @dataclass(frozen=True)
 class NativeLedgerIssueRequest:
-    """Issuance request denominated in integer 2FUNC base units."""
+    """Issuance request denominated in Drika, represented internally as exact scaled integer base units."""
 
     operation_id: str
     recipient: str
     amount_base_units: int
+    requested_value: Optional[str] = None
+    requested_unit_code: Optional[str] = None
 
     def __post_init__(self):
         _require_text("operation_id", self.operation_id)
+        _validate_requested_metadata(self.requested_value, self.requested_unit_code)
         _require_text("recipient", self.recipient)
         _require_positive_integer("amount_base_units", self.amount_base_units)
 
@@ -284,9 +315,12 @@ class NativeLedgerIssuanceRecord:
     recipient: str
     amount_base_units: int
     balance_after: int
+    requested_value: Optional[str] = None
+    requested_unit_code: Optional[str] = None
 
     def __post_init__(self):
         _require_text("operation_id", self.operation_id)
+        _validate_requested_metadata(self.requested_value, self.requested_unit_code)
         _require_text("recipient", self.recipient)
         _require_positive_integer("amount_base_units", self.amount_base_units)
         _require_non_negative_integer("balance_after", self.balance_after)
@@ -518,9 +552,33 @@ class NativeLedgerTransactionRecord:
     amount_base_units: int
     sender: Optional[str] = None
     fee_details: Optional[NativeLedgerFeeDetails] = None
+    requested_value: Optional[str] = None
+    requested_unit_code: Optional[str] = None
+    pricing_decision_at: Optional[str] = None
+    price_valid_from: Optional[str] = None
+    price_valid_until: Optional[str] = None
+    executed_at: Optional[str] = None
 
     def __post_init__(self):
         _require_text("operation_id", self.operation_id)
+        _validate_requested_metadata(self.requested_value, self.requested_unit_code)
+
+        for name in (
+            "pricing_decision_at",
+            "price_valid_from",
+            "price_valid_until",
+            "executed_at",
+        ):
+            _validate_optional_aware_timestamp(name, getattr(self, name))
+
+        if (
+            self.price_valid_from is not None
+            and self.price_valid_until is not None
+            and datetime.fromisoformat(self.price_valid_from.replace("Z", "+00:00"))
+            > datetime.fromisoformat(self.price_valid_until.replace("Z", "+00:00"))
+        ):
+            raise ValueError("price_valid_from must not be after price_valid_until")
+
         _require_text("operation_type", self.operation_type)
         _require_text("recipient", self.recipient)
         _require_positive_integer("amount_base_units", self.amount_base_units)

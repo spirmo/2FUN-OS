@@ -6,6 +6,7 @@ from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.pool import StaticPool
 
 from db.migrations import run_migrations
+from db.migrations import create_native_ledger_tables
 from db.migrations import create_concept_version_architecture
 
 
@@ -142,6 +143,50 @@ class DatabaseMigrationTests(unittest.TestCase):
             [unittest.mock.call.central(), unittest.mock.call.concept()],
         )
 
+
+
+    def test_native_amount_scale_marker_is_stable_on_empty_ledger(self):
+        with self.engine.begin() as connection:
+            create_native_ledger_tables.run_migration(connection)
+
+        with self.engine.begin() as connection:
+            create_native_ledger_tables.run_migration(connection)
+
+        with self.engine.connect() as connection:
+            marker = connection.exec_driver_sql(
+                "SELECT value FROM ledger_meta WHERE key = 'native_amount_scale'"
+            ).scalar_one()
+
+        self.assertEqual(marker, "2")
+
+    def test_populated_unmarked_ledger_fails_closed_and_rolls_back(self):
+        with self.engine.begin() as connection:
+            create_native_ledger_tables.run_migration(connection)
+
+        with self.engine.begin() as connection:
+            connection.exec_driver_sql(
+                "DELETE FROM ledger_meta WHERE key = 'native_amount_scale'"
+            )
+            connection.exec_driver_sql(
+                "INSERT INTO ledger_balances(account, amount) VALUES (?, ?)",
+                ("scale-test-account", "7"),
+            )
+
+        with self.assertRaisesRegex(RuntimeError, "scale is unknown"):
+            with self.engine.begin() as connection:
+                create_native_ledger_tables.run_migration(connection)
+
+        with self.engine.connect() as connection:
+            amount = connection.exec_driver_sql(
+                "SELECT amount FROM ledger_balances WHERE account = ?",
+                ("scale-test-account",),
+            ).scalar_one()
+            marker_count = connection.exec_driver_sql(
+                "SELECT COUNT(*) FROM ledger_meta WHERE key = 'native_amount_scale'"
+            ).scalar_one()
+
+        self.assertEqual(amount, "7")
+        self.assertEqual(marker_count, 0)
 
 if __name__ == "__main__":
     unittest.main()

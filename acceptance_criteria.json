@@ -1,0 +1,110 @@
+
+{
+  "core_components_implemented": {
+    "status": "VERIFIED",
+    "evidence": "پنج مرحله فنی مأموریت پذیرفته شده‌اند و AD001 تا AD014 بسته شده‌اند. شواهد ارزیابی نهایی نیز تکمیل اجزای اصلی 2FUNC را ثبت کرده است.",
+    "sources": [
+      {
+        "event": "WORKFLOW_STAGE_ACCEPTANCE_EVIDENCE_RECORDED",
+        "timestamp": "2026-12-17T14:56:37.968404+00:00",
+        "stage_id": "FINAL_ASSESSMENT_MISSION_APPROVAL"
+      },
+      {
+        "event": "WORKFLOW_REMEDIATION_EVIDENCE_RECORDED",
+        "timestamp": "2026-12-16T18:56:09.864831+00:00",
+        "remediation_id": "NATIVE_LEDGER_AD014"
+      }
+    ]
+  },
+  "central_uvi_and_database_integration": {
+    "status": "VERIFIED",
+    "evidence": "چرخه پایگاه داده مرکزی پذیرفته شده است. مهاجرت‌های مرکزی روی پایگاه اصلی اجرا و جداول و ستون‌های موردنیاز بررسی شده‌اند؛ چهار رکورد UVI نیز با محتوای دقیقاً یکسان به Native Ledger منتقل شده‌اند.",
+    "sources": [
+      {
+        "event": "WORKFLOW_STAGE_ACCEPTANCE_EVIDENCE_RECORDED",
+        "timestamp": "2026-11-19T07:51:21.759535+00:00",
+        "stage_id": "CENTRAL_DATABASE_LIFECYCLE"
+      },
+      {
+        "event": "WORKFLOW_STAGE_ACCEPTANCE_EVIDENCE_RECORDED",
+        "timestamp": "2026-12-17T14:56:37.968404+00:00",
+        "stage_id": "FINAL_ASSESSMENT_MISSION_APPROVAL"
+      }
+    ]
+  },
+  "value_calculations_and_transaction_records": {
+    "status": "VERIFIED",
+    "evidence": "قواعد تبدیل مقدار، دقت Decimal، ثبت تراکنش‌ها و شواهد مالی Native Ledger پیاده‌سازی و آزمون شده‌اند. محدودیت‌های دقت و محرمانگی قیمت پایه حفظ شده‌اند.",
+    "sources": [
+      {
+        "event": "WORKFLOW_STAGE_ACCEPTANCE_EVIDENCE_RECORDED",
+        "timestamp": "2026-11-19T17:02:30.832080+00:00",
+        "stage_id": "ECONOMIC_SUPPLY_INTEGRATION"
+      },
+      {
+        "event": "WORKFLOW_REMEDIATION_EVIDENCE_RECORDED",
+        "timestamp": "2026-12-14T19:57:00.441423+00:00",
+        "remediation_id": "NATIVE_LEDGER_AD010"
+      }
+    ]
+  },
+  "idempotency_and_duplicate_handling": {
+    "status": "VERIFIED",
+    "evidence": "یکپارچگی و جلوگیری از عملیات تکراری در مراحل فنی و Native Ledger آزمون شده‌اند. Outbox، بازیابی عملیات، idempotency مقصد و جلوگیری از ارسال مجدد کورکورانه در وضعیت نامشخص مستند شده‌اند.",
+    "sources": [
+      {
+        "event": "WORKFLOW_STAGE_ACCEPTANCE_EVIDENCE_RECORDED",
+        "timestamp": "2026-11-18T06:54:05.635244+00:00",
+        "stage_id": "VALUE_OPERATION_INTEGRITY_IDEMPOTENCY"
+      },
+      {
+        "event": "WORKFLOW_REMEDIATION_EVIDENCE_RECORDED",
+        "timestamp": "2026-12-13T02:39:36.233547+00:00",
+        "remediation_id": "NATIVE_LEDGER_AD003"
+      }
+    ]
+  },
+  "approved_supply_and_release_rules": {
+    "status": "VERIFIED",
+    "evidence": "قواعد عرضه، انتشار، سقف عرضه و مراحل انتشار در پیاده‌سازی و آزمون‌های مربوطه پوشش داده شده‌اند و مرحله انتشار پایدار پذیرفته شده است.",
+    "sources": [
+      {
+        "event": "WORKFLOW_STAGE_ACCEPTANCE_EVIDENCE_RECORDED",
+        "timestamp": "2026-11-19T15:15:50.501602+00:00",
+        "stage_id": "PERSISTENT_RELEASE_ISSUANCE"
+      },
+      {
+        "event": "WORKFLOW_STAGE_ACCEPTANCE_EVIDENCE_RECORDED",
+        "timestamp": "2026-11-19T17:02:30.832080+00:00",
+        "stage_id": "ECONOMIC_SUPPLY_INTEGRATION"
+      }
+    ]
+  },
+  "relevant_tests": {
+    "status": "VERIFIED",
+    "evidence": "مجموع 291 آزمون یکپارچه با موفقیت اجرا شده‌اند: 180 آزمون OS و 111 آزمون Finance. مهاجرت مرکزی و بررسی سلامت API نیز جداگانه تأیید شده‌اند.",
+    "sources": [
+      {
+        "event": "WORKFLOW_STAGE_ACCEPTANCE_EVIDENCE_RECORDED",
+        "timestamp": "2026-12-17T14:56:37.968404+00:00",
+        "stage_id": "FINAL_ASSESSMENT_MISSION_APPROVAL"
+      }
+    ]
+  },
+  "documentation_and_release_readiness": {
+    "status": "VERIFIED",
+    "evidence": "مرحله مستندات و آمادگی فنی پذیرفته شده است. API محلی با موفقیت راه‌اندازی شده و پاسخ /health برابر HTTP 200 بوده است. این پذیرش به معنی تأیید استقرار عمومی یا احراز هویت واقعی Telegram نیست.",
+    "sources": [
+      {
+        "event": "WORKFLOW_STAGE_ACCEPTANCE_EVIDENCE_RECORDED",
+        "timestamp": "2026-11-24T11:08:55.712994+00:00",
+        "stage_id": "DOCUMENTATION_RELEASE_READINESS"
+      },
+      {
+        "event": "WORKFLOW_STAGE_ACCEPTANCE_EVIDENCE_RECORDED",
+        "timestamp": "2026-12-17T14:56:37.968404+00:00",
+        "stage_id": "FINAL_ASSESSMENT_MISSION_APPROVAL"
+      }
+    ]
+  }
+}
