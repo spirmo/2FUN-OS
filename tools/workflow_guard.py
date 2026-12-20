@@ -290,10 +290,312 @@ def verify():
         if not isinstance(action, dict) or action.get("status") != "COMPLETED":
             errors.append("Closed mission next_action is not marked COMPLETED.")
 
+    elif status == "PAUSED":
+        if catalog_active is None or catalog_active.get("status") != "PAUSED":
+            errors.append("Paused mission catalog status is invalid.")
+        if mission.get("closure_approved") is not False:
+            errors.append("Paused mission cannot have closure approval.")
+
+        active_stages = [
+            item for item in catalog_stages
+            if isinstance(item, dict) and item.get("status") == "ACTIVE"
+        ]
+        matching_stages = [
+            item for item in active_stages
+            if item.get("id") == current_stage_id
+        ]
+        if len(active_stages) != 1 or len(matching_stages) != 1:
+            errors.append("Paused mission must preserve exactly one current ACTIVE stage.")
+
+        snapshot = (
+            catalog_active.get("paused_snapshot")
+            if isinstance(catalog_active, dict) else None
+        )
+        if not isinstance(snapshot, dict) or snapshot.get("version") != 1:
+            errors.append("Paused mission snapshot is missing or invalid.")
+        else:
+            saved_mission = snapshot.get("active_mission")
+            saved_action = snapshot.get("next_action")
+            if (
+                not isinstance(saved_mission, dict)
+                or str(saved_mission.get("id")) != str(mission.get("id"))
+                or saved_mission.get("status") != "ACTIVE"
+                or saved_mission.get("current_stage") != current_stage_id
+                or not isinstance(saved_action, dict)
+            ):
+                errors.append("Paused mission snapshot does not match its saved state.")
+            else:
+                expected_action_id = (
+                    "BUILD_EVIDENCE_BASED_TECHNICAL_STAGE_PLAN"
+                    if current_stage_id == "MISSION_TECHNICAL_PLAN"
+                    else current_stage_id
+                )
+                if saved_action.get("id") != expected_action_id:
+                    errors.append("Paused mission next action does not match its stage.")
+
+        pause_events = [
+            event for event in events
+            if isinstance(event, dict)
+            and event.get("event") == "MISSION_PAUSED"
+            and str(event.get("mission_id")) == str(mission.get("id"))
+        ]
+        if not pause_events:
+            errors.append("Paused mission history event is missing.")
+
+        action = state.get("next_action")
+        expected_action_id = (
+            "BUILD_EVIDENCE_BASED_TECHNICAL_STAGE_PLAN"
+            if current_stage_id == "MISSION_TECHNICAL_PLAN"
+            else current_stage_id
+        )
+        if not isinstance(action, dict) or action.get("id") != expected_action_id:
+            errors.append("Paused mission next action does not match its current stage.")
+
     else:
         errors.append(f"Unsupported mission status: {status}")
 
+    try:
+        _gate_records(events)
+    except ValueError as exc:
+        errors.append(f"Gate history invalid: {exc}")
+
+    try:
+        _decision_records(events)
+    except ValueError as exc:
+        errors.append(f"Decision history invalid: {exc}")
+
     return errors, state, events
+
+
+def _close_generic_mission(args, state, events, approval):
+    mission = state.get("active_mission")
+    if not isinstance(mission, dict):
+        print("MISSION CLOSURE BLOCKED: active mission is invalid")
+        return 1
+
+    mission_id = mission.get("id")
+    final_id = mission.get("current_stage")
+
+    if (
+        mission.get("status") != "ACTIVE"
+        or mission.get("closure_approved") is not False
+        or final_id is None
+        or not str(final_id).strip()
+    ):
+        print("MISSION CLOSURE BLOCKED: mission is not in an active closable state")
+        return 1
+
+    try:
+        catalog = load_catalog()
+        if str(catalog.get("active_mission_id")) != str(mission_id):
+            print("MISSION CLOSURE BLOCKED: catalog active mission mismatch")
+            return 1
+
+        matches = [
+            item for item in catalog.get("missions", [])
+            if isinstance(item, dict)
+            and str(item.get("id")) == str(mission_id)
+        ]
+        if len(matches) != 1:
+            print("MISSION CLOSURE BLOCKED: catalog mission is missing or duplicated")
+            return 1
+
+        catalog_mission = matches[0]
+        if catalog_mission.get("status") != "ACTIVE":
+            print("MISSION CLOSURE BLOCKED: catalog mission is not ACTIVE")
+            return 1
+
+        stages = catalog_mission.get("stages")
+        if not isinstance(stages, list) or not stages:
+            print("MISSION CLOSURE BLOCKED: mission stages are missing")
+            return 1
+
+        stage_matches = [
+            (index, stage)
+            for index, stage in enumerate(stages)
+            if isinstance(stage, dict)
+            and str(stage.get("id")) == str(final_id)
+        ]
+        if len(stage_matches) != 1:
+            print("MISSION CLOSURE BLOCKED: current stage is missing or duplicated")
+            return 1
+
+        final_index, final_stage = stage_matches[0]
+        if final_index != len(stages) - 1:
+            print("MISSION CLOSURE BLOCKED: current stage is not the final mission stage")
+            return 1
+        if final_stage.get("status") != "ACTIVE":
+            print("MISSION CLOSURE BLOCKED: final stage is not ACTIVE")
+            return 1
+        if any(
+            not isinstance(stage, dict) or stage.get("status") != "COMPLETED"
+            for stage in stages[:final_index]
+        ):
+            print("MISSION CLOSURE BLOCKED: a preceding stage is not COMPLETED")
+            return 1
+
+        criteria = final_stage.get("acceptance")
+        if (
+            not isinstance(criteria, list)
+            or not criteria
+            or any(not isinstance(item, str) or not item.strip() for item in criteria)
+        ):
+            print("MISSION CLOSURE BLOCKED: final-stage acceptance criteria are invalid")
+            return 1
+
+        evidence_events = [
+            event for event in events
+            if isinstance(event, dict)
+            and event.get("event") == "WORKFLOW_STAGE_ACCEPTANCE_EVIDENCE_RECORDED"
+            and str(event.get("mission_id")) == str(mission_id)
+            and str(event.get("stage_id")) == str(final_id)
+        ]
+        if len(evidence_events) != 1:
+            print("MISSION CLOSURE BLOCKED: exactly one final-stage evidence event is required")
+            return 1
+
+        evidence = evidence_events[0].get("acceptance_evidence")
+        if (
+            not isinstance(evidence, list)
+            or len(evidence) != len(criteria)
+            or any(
+                not isinstance(record, dict)
+                or record.get("criterion") != criterion
+                or not isinstance(record.get("evidence"), str)
+                or not record["evidence"].strip()
+                for criterion, record in zip(criteria, evidence)
+            )
+        ):
+            print("MISSION CLOSURE BLOCKED: final-stage evidence is incomplete or mismatched")
+            return 1
+
+        remediation_records = _remediation_records(events, mission_id)
+        blockers = [
+            item for item in remediation_records.values()
+            if item.get("stage_id") == final_id
+            and item.get("required", True) is True
+            and item.get("status") != "CLOSED"
+        ]
+        if blockers:
+            print("MISSION CLOSURE BLOCKED: required final-stage remediation remains open")
+            for item in blockers:
+                print("BLOCKER:", item.get("id"), "|", item.get("status"))
+            return 1
+
+        original_history = HISTORY_FILE.read_bytes()
+        if original_history and not original_history.endswith(b"\n"):
+            print("MISSION CLOSURE BLOCKED: history has an incomplete final line")
+            return 1
+
+        updated_state = json.loads(json.dumps(state))
+        updated_catalog = json.loads(json.dumps(catalog))
+        updated_mission = updated_state["active_mission"]
+        updated_catalog_mission = next(
+            item for item in updated_catalog["missions"]
+            if str(item.get("id")) == str(mission_id)
+        )
+
+        updated_mission["status"] = "CLOSED"
+        updated_mission["closure_approved"] = True
+        acceptance_state = updated_mission.get("acceptance_criteria")
+        if (
+            isinstance(acceptance_state, dict)
+            and "user_closure_approval" in acceptance_state
+        ):
+            acceptance_state["user_closure_approval"] = "APPROVED"
+
+        updated_final_stage = updated_catalog_mission["stages"][-1]
+        updated_final_stage["status"] = "COMPLETED"
+
+        plan = updated_catalog_mission.get("technical_stage_plan")
+        if isinstance(plan, dict) and plan.get("status") == "APPROVED":
+            plan_stages = plan.get("stages")
+            if not isinstance(plan_stages, list) or any(
+                not isinstance(item, dict) for item in plan_stages
+            ):
+                print("MISSION CLOSURE BLOCKED: approved technical plan is invalid")
+                return 1
+            for plan_stage in plan_stages:
+                plan_stage["status"] = "COMPLETED"
+        elif (
+            isinstance(plan, dict)
+            and plan.get("status") == "PENDING_APPROVAL"
+            and plan.get("stages")
+        ):
+            print("MISSION CLOSURE BLOCKED: technical plan stages remain unapproved")
+            return 1
+
+        updated_catalog_mission["status"] = "CLOSED"
+        updated_catalog_mission["next_action"] = {
+            "id": final_id,
+            "description": (
+                f"Mission {mission_id} closed after its defined stage "
+                "acceptance evidence and required remediations were verified."
+            ),
+            "status": "COMPLETED",
+        }
+        updated_state["next_action"] = {
+            "id": final_id,
+            "description": (
+                f"Mission {mission_id} closure completed with its defined "
+                "acceptance evidence and required remediations verified."
+            ),
+            "status": "COMPLETED",
+        }
+
+        timestamp = datetime.now(timezone.utc).isoformat()
+        new_events = [
+            {
+                "timestamp": timestamp,
+                "event": "WORKFLOW_STAGE_ACCEPTED",
+                "mission_id": mission_id,
+                "stage_id": final_id,
+                "approval": approval,
+                "acceptance_evidence": evidence,
+            },
+            {
+                "timestamp": timestamp,
+                "event": "MISSION_CLOSED",
+                "mission_id": mission_id,
+                "approval": approval,
+                "closure_evidence": (
+                    f"{len(criteria)} final-stage acceptance criteria verified; "
+                    "required final-stage remediations closed."
+                ),
+                "scope_note": (
+                    "Mission-specific technical closure; deployment status is not inferred."
+                ),
+                "mission_status": "CLOSED",
+                "closure_approved": True,
+            },
+        ]
+
+        updated_history = original_history + b"".join(
+            (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8")
+            for event in new_events
+        )
+
+        _write_files_transactionally({
+            HISTORY_FILE: updated_history,
+            CATALOG_FILE: (
+                json.dumps(updated_catalog, ensure_ascii=False, indent=2) + "\n"
+            ).encode("utf-8"),
+            STATE_FILE: (
+                json.dumps(updated_state, ensure_ascii=False, indent=2) + "\n"
+            ).encode("utf-8"),
+        })
+
+    except (OSError, RuntimeError, TypeError, ValueError, KeyError, StopIteration) as exc:
+        print("MISSION CLOSURE BLOCKED:", exc)
+        return 1
+
+    print("MISSION CLOSURE: SUCCESS")
+    print("MISSION ID:", mission_id)
+    print("MISSION STATUS: CLOSED")
+    print("CLOSURE APPROVAL: APPROVED")
+    print("FINAL STAGE:", final_id)
+    print("DEPLOYMENT STATUS: NOT INFERRED")
+    return 0
 
 
 def command_close_mission(args):
@@ -311,6 +613,8 @@ def command_close_mission(args):
 
     mission = state["active_mission"]
     mission_id = mission.get("id")
+    if str(mission_id) != "1":
+        return _close_generic_mission(args, state, events, approval)
     final_id = "FINAL_ASSESSMENT_MISSION_APPROVAL"
 
     if (
@@ -710,6 +1014,188 @@ def command_history(_args):
     return 0
 
 
+EXISTING_WORK_FIRST_POLICIES = ("ENABLED", "DISABLED")
+EXISTING_WORK_SOURCE_KEYS = (
+    "code", "documentation", "tests", "previous_decisions",
+    "archived_conversations",
+)
+EXISTING_WORK_SOURCE_STATUSES = ("REVIEWED", "UNKNOWN / NOT_ACCESSIBLE")
+
+
+def _existing_work_policy(mission):
+    """Return the explicit policy, treating legacy missions as DISABLED."""
+    value = mission.get("existing_work_first_policy", "DISABLED")
+    return value if value in EXISTING_WORK_FIRST_POLICIES else "INVALID"
+
+
+def _validate_existing_work_assessment(data):
+    if not isinstance(data, dict):
+        raise ValueError("Assessment must be a JSON object")
+    sources = data.get("sources")
+    if not isinstance(sources, dict):
+        raise ValueError("sources must be an object")
+    if set(sources) != set(EXISTING_WORK_SOURCE_KEYS):
+        raise ValueError("sources must cover code, documentation, tests, previous_decisions, archived_conversations")
+    normalized_sources = {}
+    for key in EXISTING_WORK_SOURCE_KEYS:
+        item = sources.get(key)
+        if not isinstance(item, dict):
+            raise ValueError(f"source {key} must be an object")
+        status = item.get("status")
+        details = item.get("details")
+        if status not in EXISTING_WORK_SOURCE_STATUSES:
+            raise ValueError(f"source {key} has an invalid status")
+        if not isinstance(details, str) or not details.strip():
+            raise ValueError(f"source {key} requires details")
+        detail_text = details.strip()
+        unavailable_claim = any(token in detail_text.casefold() for token in (
+            "not accessible", "inaccessible", "unavailable", "could not access",
+        ))
+        if status == "REVIEWED" and unavailable_claim:
+            raise ValueError(
+                f"source {key} describes inaccessible material and must use UNKNOWN / NOT_ACCESSIBLE"
+            )
+        normalized_sources[key] = {"status": status, "details": detail_text}
+    summary = data.get("summary")
+    if not isinstance(summary, str) or not summary.strip():
+        raise ValueError("assessment summary is required")
+    result = {"sources": normalized_sources, "summary": summary.strip()}
+    for key in ("reusable_work", "gaps", "limitations"):
+        values = data.get(key)
+        if not isinstance(values, list) or not values:
+            raise ValueError(f"{key} must be a non-empty list; state explicitly when none were found")
+        if any(not isinstance(value, str) or not value.strip() for value in values):
+            raise ValueError(f"{key} entries must be non-empty text")
+        result[key] = [value.strip() for value in values]
+    return result
+
+
+def _find_existing_work_assessment(events, mission_id, stage_id):
+    matches = [
+        event for event in events
+        if isinstance(event, dict)
+        and event.get("event") == "WORKFLOW_EXISTING_WORK_ASSESSMENT_RECORDED"
+        and str(event.get("mission_id")) == str(mission_id)
+        and event.get("stage_id") == stage_id
+    ]
+    if len(matches) != 1:
+        return None
+    try:
+        normalized = _validate_existing_work_assessment(matches[0].get("assessment"))
+    except ValueError:
+        return None
+    return matches[0] if normalized == matches[0].get("assessment") else None
+
+
+def command_set_existing_work_policy(args):
+    errors, _state, _events = verify()
+    if errors:
+        print("EXISTING WORK POLICY: BLOCKED")
+        for error in errors:
+            print("ERROR:", error)
+        return 1
+    policy = str(args.policy).upper()
+    if policy not in EXISTING_WORK_FIRST_POLICIES:
+        print("EXISTING WORK POLICY: policy must be ENABLED or DISABLED")
+        return 1
+    approval = args.approval
+    if not isinstance(approval, str) or not approval.strip():
+        print("EXISTING WORK POLICY: explicit approval is required")
+        return 1
+    try:
+        catalog = load_catalog()
+        matches = [item for item in catalog.get("missions", [])
+                   if isinstance(item, dict)
+                   and str(item.get("id")) == str(args.mission_id)]
+        if len(matches) != 1:
+            raise ValueError("mission missing or ambiguous")
+        mission = matches[0]
+        if mission.get("status") == "CLOSED" or mission.get("closure_approved") is True:
+            raise ValueError("closed missions are protected")
+        old_policy = _existing_work_policy(mission)
+        if old_policy == "INVALID":
+            raise ValueError("mission has an invalid existing-work policy")
+        if old_policy == policy:
+            print("EXISTING WORK POLICY: unchanged:", policy)
+            return 0
+        original_history = HISTORY_FILE.read_bytes()
+        if original_history and not original_history.endswith(b"\n"):
+            raise ValueError("history has an incomplete final line")
+        updated_catalog = json.loads(json.dumps(catalog))
+        target = next(item for item in updated_catalog["missions"]
+                      if str(item.get("id")) == str(args.mission_id))
+        target["existing_work_first_policy"] = policy
+        event = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "event": "WORKFLOW_EXISTING_WORK_POLICY_CHANGED",
+            "mission_id": target["id"],
+            "previous_policy": old_policy,
+            "existing_work_first_policy": policy,
+            "approval": "USER_EXPLICIT_APPROVAL",
+            "approval_text": approval.strip(),
+        }
+        updated_history = original_history + (
+            json.dumps(event, ensure_ascii=False) + "\n"
+        ).encode("utf-8")
+        _write_files_transactionally({
+            CATALOG_FILE: (json.dumps(updated_catalog, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+            HISTORY_FILE: updated_history,
+        })
+    except (OSError, RuntimeError, TypeError, ValueError, KeyError, StopIteration) as exc:
+        print("EXISTING WORK POLICY: REJECTED:", exc)
+        return 1
+    print("EXISTING WORK POLICY: UPDATED")
+    print("MISSION:", args.mission_id)
+    print("POLICY:", policy)
+    return 0
+
+
+def command_record_existing_work_assessment(args):
+    errors, state, events = verify()
+    if errors or state is None:
+        print("EXISTING WORK ASSESSMENT: BLOCKED")
+        for error in errors:
+            print("ERROR:", error)
+        return 1
+    active = state.get("active_mission", {})
+    mission_id = active.get("id")
+    if str(args.mission_id) != str(mission_id) or args.stage_id != active.get("current_stage"):
+        print("EXISTING WORK ASSESSMENT: only the active mission's current stage may be assessed")
+        return 1
+    try:
+        catalog = load_catalog()
+        matches = [item for item in catalog.get("missions", [])
+                   if isinstance(item, dict) and str(item.get("id")) == str(mission_id)]
+        if len(matches) != 1 or _existing_work_policy(matches[0]) != "ENABLED":
+            raise ValueError("Existing Work First is not ENABLED for this mission")
+        if any(isinstance(event, dict)
+               and event.get("event") == "WORKFLOW_EXISTING_WORK_ASSESSMENT_RECORDED"
+               and str(event.get("mission_id")) == str(mission_id)
+               and event.get("stage_id") == args.stage_id for event in events):
+            raise ValueError("assessment already recorded for this mission stage")
+        assessment = _validate_existing_work_assessment(json.loads(args.assessment))
+        original_history = HISTORY_FILE.read_bytes()
+        if original_history and not original_history.endswith(b"\n"):
+            raise ValueError("history has an incomplete final line")
+        event = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "event": "WORKFLOW_EXISTING_WORK_ASSESSMENT_RECORDED",
+            "mission_id": mission_id,
+            "stage_id": args.stage_id,
+            "assessment": assessment,
+        }
+        HISTORY_FILE.write_bytes(original_history + (
+            json.dumps(event, ensure_ascii=False) + "\n"
+        ).encode("utf-8"))
+    except (OSError, RuntimeError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        print("EXISTING WORK ASSESSMENT: REJECTED:", exc)
+        return 1
+    print("EXISTING WORK ASSESSMENT: RECORDED")
+    print("MISSION:", mission_id)
+    print("STAGE:", args.stage_id)
+    return 0
+
+
 def command_missions(_args):
     errors, state, _events = verify()
     if errors or state is None:
@@ -725,7 +1211,8 @@ def command_missions(_args):
     for mission in catalog.get("missions", []):
         marker = " [ACTIVE]" if str(mission.get("id")) == str(catalog.get("active_mission_id")) else ""
         print(f"  {mission.get(chr(105)+chr(100))}: {mission.get(chr(116)+chr(105)+chr(116)+chr(108)+chr(101))} | "
-              f"status={mission.get(chr(115)+chr(116)+chr(97)+chr(116)+chr(117)+chr(115))}{marker}")
+              f"status={mission.get(chr(115)+chr(116)+chr(97)+chr(116)+chr(117)+chr(115))} | "
+              f"existing_work_first_policy={_existing_work_policy(mission)}{marker}")
     return 0
 
 
@@ -746,7 +1233,9 @@ def command_show_mission(args):
     if mission is None:
         print(f"MISSION NOT FOUND: {args.mission_id}")
         return 1
-    print(json.dumps(mission, ensure_ascii=False, indent=2))
+    displayed_mission = dict(mission)
+    displayed_mission.setdefault("existing_work_first_policy", "DISABLED")
+    print(json.dumps(displayed_mission, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -1072,8 +1561,8 @@ def command_record_stage_evidence(args):
 
 
 def _validate_technical_stage_plan(stages):
-    if not isinstance(stages, list) or len(stages) != 6:
-        raise ValueError("Technical plan must contain exactly six stages.")
+    if not isinstance(stages, list) or not stages:
+        raise ValueError("Technical plan must contain at least one stage.")
 
     normalized = []
     seen_ids = set()
@@ -1279,6 +1768,15 @@ def command_accept_stage(args):
     ]
     if len(matches) != 1:
         print("STAGE ACCEPTANCE: active mission missing or ambiguous")
+        return 1
+    policy = _existing_work_policy(matches[0])
+    if policy == "INVALID":
+        print("STAGE ACCEPTANCE: invalid existing-work policy")
+        return 1
+    if policy == "ENABLED" and _find_existing_work_assessment(
+        events, mission_id, stage_id
+    ) is None:
+        print("STAGE ACCEPTANCE: valid existing-work assessment is required")
         return 1
 
     stages = matches[0].get("stages")
@@ -1541,6 +2039,442 @@ def command_accept_stage(args):
         print("TECHNICAL STAGES ACTIVATED:", len(plan_stages))
     return 0
 
+
+
+
+DECISION_REGISTERED_EVENT = "WORKFLOW_DECISION_REGISTERED"
+DECISION_STATUS_EVENT = "WORKFLOW_DECISION_STATUS_CHANGED"
+DECISION_EXECUTION_EVENT = "WORKFLOW_DECISION_EXECUTION_CHANGED"
+
+DECISION_STATUSES = ("PENDING", "APPROVED", "REJECTED")
+DECISION_EXECUTION_STATUSES = ("NOT_STARTED", "IN_PROGRESS", "COMPLETED", "FAILED")
+
+
+def _decision_records(events):
+    records = {}
+
+    for number, event in enumerate(events, 1):
+        if not isinstance(event, dict):
+            continue
+
+        event_type = event.get("event")
+        if event_type not in (
+            DECISION_REGISTERED_EVENT,
+            DECISION_STATUS_EVENT,
+            DECISION_EXECUTION_EVENT,
+        ):
+            continue
+
+        mission_id = event.get("mission_id")
+        decision_id = event.get("decision_id")
+
+        if mission_id is None or not str(mission_id).strip():
+            raise ValueError(
+                f"Invalid decision event at history entry {number}: mission_id required"
+            )
+
+        if not isinstance(decision_id, str) or not decision_id.strip():
+            raise ValueError(
+                f"Invalid decision event at history entry {number}: decision_id required"
+            )
+
+        key = decision_id
+        record = records.get(key)
+
+        if event_type == DECISION_REGISTERED_EVENT:
+            if record is not None:
+                raise ValueError(f"Duplicate decision_id: {decision_id}")
+
+            for field in ("title", "description", "rationale", "timestamp"):
+                if not isinstance(event.get(field), str) or not event[field].strip():
+                    raise ValueError(
+                        f"Decision {decision_id}: {field} is required"
+                    )
+
+            if event.get("decision_status") != "PENDING":
+                raise ValueError(
+                    f"Decision {decision_id} must start as PENDING"
+                )
+
+            if event.get("execution_status") != "NOT_STARTED":
+                raise ValueError(
+                    f"Decision {decision_id} must start as NOT_STARTED"
+                )
+
+            records[key] = {
+                "mission_id": str(mission_id),
+                "decision_id": decision_id,
+                "title": event["title"],
+                "description": event["description"],
+                "rationale": event["rationale"],
+                "created_at": event["timestamp"],
+                "decision_status": "PENDING",
+                "execution_status": "NOT_STARTED",
+                "approval": "",
+                "rejection_reason": "",
+                "execution_evidence": "",
+            }
+            continue
+
+        if record is None:
+            raise ValueError(
+                f"Decision {decision_id} has a transition before registration"
+            )
+
+        if str(mission_id) != record["mission_id"]:
+            raise ValueError(f"Decision {decision_id} mission identity is immutable")
+
+        if event_type == DECISION_STATUS_EVENT:
+            status = event.get("status")
+
+            if record["decision_status"] != "PENDING":
+                raise ValueError(
+                    f"Decision {decision_id} status is already final"
+                )
+
+            if status == "APPROVED":
+                approval = event.get("approval")
+                if not isinstance(approval, str) or not approval.strip():
+                    raise ValueError(
+                        f"Decision {decision_id}: approval evidence required"
+                    )
+                record["approval"] = approval
+
+            elif status == "REJECTED":
+                reason = event.get("reason")
+                if not isinstance(reason, str) or not reason.strip():
+                    raise ValueError(
+                        f"Decision {decision_id}: rejection reason required"
+                    )
+                record["rejection_reason"] = reason
+
+            else:
+                raise ValueError(
+                    f"Decision {decision_id}: invalid decision status"
+                )
+
+            record["decision_status"] = status
+            continue
+
+        execution_status = event.get("execution_status")
+        evidence = event.get("evidence")
+
+        if record["decision_status"] != "APPROVED":
+            raise ValueError(
+                f"Decision {decision_id}: execution requires APPROVED status"
+            )
+
+        if not isinstance(evidence, str) or not evidence.strip():
+            raise ValueError(
+                f"Decision {decision_id}: execution evidence required"
+            )
+
+        previous = record["execution_status"]
+
+        allowed = {
+            "NOT_STARTED": ("IN_PROGRESS",),
+            "IN_PROGRESS": ("COMPLETED", "FAILED"),
+        }
+
+        if execution_status not in allowed.get(previous, ()):
+            raise ValueError(
+                f"Decision {decision_id}: invalid execution transition "
+                f"{previous} -> {execution_status}"
+            )
+
+        record["execution_status"] = execution_status
+        record["execution_evidence"] = evidence
+
+    return records
+
+
+GATE_EVENT = "WORKFLOW_GATE_TRANSITION_RECORDED"
+GATE_STATUSES = ("DEFERRED", "READY", "EXECUTED_VERIFIED")
+GATE_IDENTITY_FIELDS = ("mission_id", "gate_id", "stage_id", "gate_type")
+
+
+def _gate_records(events):
+    records = {}
+    for number, event in enumerate(events, 1):
+        if not isinstance(event, dict) or event.get("event") != GATE_EVENT:
+            continue
+        mission_id = event.get("mission_id")
+        gate_id = event.get("gate_id")
+        status = event.get("status")
+        if mission_id is None or not str(mission_id).strip():
+            raise ValueError(f"Invalid Gate event at history entry {number}: mission_id required")
+        if not isinstance(gate_id, str) or not gate_id.strip():
+            raise ValueError(f"Invalid Gate event at history entry {number}: gate_id required")
+        if status not in GATE_STATUSES:
+            raise ValueError(f"Invalid Gate status at history entry {number}")
+        key = (str(mission_id), gate_id)
+        previous = records.get(key)
+        identity = {field: event.get(field) for field in GATE_IDENTITY_FIELDS}
+        if any(not isinstance(identity[field], str) or not identity[field].strip()
+               for field in ("gate_id", "stage_id", "gate_type")):
+            raise ValueError(f"Invalid Gate identity at history entry {number}")
+        if previous is None:
+            if status != "DEFERRED":
+                raise ValueError(f"Gate {gate_id} must start as DEFERRED")
+        else:
+            old_identity = {field: previous.get(field) for field in GATE_IDENTITY_FIELDS}
+            if identity != old_identity:
+                raise ValueError(f"Gate {gate_id} identity is immutable")
+            allowed = {
+                "DEFERRED": "READY",
+                "READY": "EXECUTED_VERIFIED",
+            }
+            if allowed.get(previous.get("status")) != status:
+                raise ValueError(f"Invalid Gate transition for {gate_id}: "
+                                 f"{previous.get('status')} -> {status}")
+        if status == "DEFERRED":
+            for field in ("reason", "blockers", "conditions"):
+                if field not in event:
+                    raise ValueError(f"Gate {gate_id}: {field} is required")
+        elif status == "READY":
+            if not isinstance(event.get("readiness_evidence"), str) or not event["readiness_evidence"].strip():
+                raise ValueError(f"Gate {gate_id}: readiness evidence required")
+            if not isinstance(event.get("approval"), str) or not event["approval"].strip():
+                raise ValueError(f"Gate {gate_id}: approval required")
+        else:
+            for field in ("execution_evidence", "verification_evidence", "approval"):
+                if not isinstance(event.get(field), str) or not event[field].strip():
+                    raise ValueError(f"Gate {gate_id}: {field} required")
+        records[key] = event
+    return records
+
+
+def command_gate_transition(args):
+    try:
+        catalog = load_catalog()
+        events = load_history()
+        records = _gate_records(events)
+
+        mission = next((item for item in catalog.get("missions", [])
+                        if str(item.get("id")) == str(args.mission_id)), None)
+        if mission is None:
+            raise ValueError("Mission does not exist")
+        if mission.get("status") not in ("ACTIVE", "APPROVED"):
+            raise ValueError("Gate transitions are blocked for protected or inactive missions")
+
+        stages = mission.get("stages", [])
+        gate_stage = next(
+            (
+                stage for stage in stages
+                if isinstance(stage, dict) and stage.get("id") == args.stage_id
+            ),
+            None,
+        )
+        if gate_stage is None:
+            raise ValueError("Gate stage does not exist in this mission")
+
+        if not args.gate_id.strip() or not args.gate_type.strip():
+            raise ValueError("gate_id and gate_type are required")
+        key = (str(args.mission_id), args.gate_id)
+        previous = records.get(key)
+        status = args.status
+        if status not in GATE_STATUSES:
+            raise ValueError("Unsupported Gate status")
+
+        identity = {
+            "mission_id": args.mission_id,
+            "gate_id": args.gate_id,
+            "stage_id": args.stage_id,
+            "gate_type": args.gate_type,
+        }
+        if previous is None:
+            protected_stage_statuses = {
+                "CLOSED",
+                "COMPLETED",
+                "DEFERRED",
+                "READY",
+                "EXECUTED_VERIFIED",
+            }
+            if gate_stage.get("status") in protected_stage_statuses:
+                raise ValueError(
+                    "A new Gate cannot be attached to a protected Stage"
+                )
+
+            if status != "DEFERRED":
+                raise ValueError("A new Gate must start as DEFERRED")
+            if not args.reason.strip():
+                raise ValueError("DEFERRED requires a reason")
+            event = {
+                **identity, "event": GATE_EVENT, "status": status,
+                "reason": args.reason,
+                "blockers": args.blockers,
+                "conditions": args.conditions,
+            }
+        else:
+            old_identity = {field: previous.get(field) for field in GATE_IDENTITY_FIELDS}
+            if identity != old_identity:
+                raise ValueError("Gate identity cannot be changed")
+            expected = {"DEFERRED": "READY", "READY": "EXECUTED_VERIFIED"}
+            if expected.get(previous.get("status")) != status:
+                raise ValueError("Gate transition order violation")
+            event = {**identity, "event": GATE_EVENT, "status": status}
+            if status == "READY":
+                event["readiness_evidence"] = args.readiness_evidence
+                event["approval"] = args.approval
+                if not args.readiness_evidence.strip() or not args.approval.strip():
+                    raise ValueError("READY requires readiness evidence and approval")
+            else:
+                event["execution_evidence"] = args.execution_evidence
+                event["verification_evidence"] = args.verification_evidence
+                event["approval"] = args.approval
+                if not all(value.strip() for value in (
+                    args.execution_evidence, args.verification_evidence, args.approval
+                )):
+                    raise ValueError("Final Gate status requires execution evidence, verification evidence and approval")
+
+        event["timestamp"] = datetime.now(timezone.utc).isoformat()
+        original_history = HISTORY_FILE.read_bytes()
+        separator = (
+            b""
+            if not original_history or original_history.endswith(bytes([10]))
+            else bytes([10])
+        )
+        event_line = json.dumps(event, ensure_ascii=False).encode("utf-8") + bytes([10])
+        content = original_history + separator + event_line
+        _write_files_transactionally({HISTORY_FILE: content})
+        print("GATE TRANSITION RECORDED:", args.gate_id, "->", status)
+        return 0
+    except (OSError, ValueError, TypeError, StopIteration) as exc:
+        print("GATE TRANSITION: BLOCKED:", exc)
+        return 1
+
+
+
+def command_decision(args):
+    try:
+        catalog = load_catalog()
+        events = load_history()
+        records = _decision_records(events)
+
+        action = args.action
+
+        if action == "list":
+            mission_filter = (
+                str(args.mission_id) if args.mission_id is not None else None
+            )
+            selected = [
+                item for item in records.values()
+                if mission_filter is None or item["mission_id"] == mission_filter
+            ]
+            print(json.dumps(selected, ensure_ascii=False, indent=2))
+            return 0
+
+        mission_id = str(args.mission_id)
+        mission = next(
+            (
+                item for item in catalog.get("missions", [])
+                if str(item.get("id")) == mission_id
+            ),
+            None,
+        )
+
+        if mission is None:
+            raise ValueError("Mission does not exist")
+
+        if mission.get("status") == "CLOSED":
+            raise ValueError("New decision changes are blocked for closed missions")
+
+        decision_id = args.decision_id
+        if not isinstance(decision_id, str) or not decision_id.strip():
+            raise ValueError("decision_id is required")
+
+        previous = records.get(decision_id)
+
+        if action == "add":
+            if previous is not None:
+                raise ValueError("decision_id already exists")
+
+            event = {
+                "event": DECISION_REGISTERED_EVENT,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "mission_id": args.mission_id,
+                "decision_id": decision_id,
+                "title": args.title,
+                "description": args.description,
+                "rationale": args.rationale,
+                "decision_status": "PENDING",
+                "execution_status": "NOT_STARTED",
+            }
+
+            for field in ("title", "description", "rationale"):
+                if not isinstance(event[field], str) or not event[field].strip():
+                    raise ValueError(f"{field} is required")
+
+        else:
+            if previous is None:
+                raise ValueError("Decision does not exist")
+
+            if previous["mission_id"] != mission_id:
+                raise ValueError("Decision belongs to another mission")
+
+            if action in ("approve", "reject"):
+                if previous["decision_status"] != "PENDING":
+                    raise ValueError("Decision status is already final")
+
+                event = {
+                    "event": DECISION_STATUS_EVENT,
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "mission_id": args.mission_id,
+                    "decision_id": decision_id,
+                }
+
+                if action == "approve":
+                    if not args.approval.strip():
+                        raise ValueError("Explicit approval text is required")
+                    event.update({
+                        "status": "APPROVED",
+                        "approval": args.approval,
+                    })
+                else:
+                    if not args.reason.strip():
+                        raise ValueError("Rejection reason is required")
+                    event.update({
+                        "status": "REJECTED",
+                        "reason": args.reason,
+                    })
+
+            elif action == "execution":
+                if previous["decision_status"] != "APPROVED":
+                    raise ValueError("Execution requires an approved decision")
+
+                if not args.evidence.strip():
+                    raise ValueError("Execution evidence is required")
+
+                event = {
+                    "event": DECISION_EXECUTION_EVENT,
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "mission_id": args.mission_id,
+                    "decision_id": decision_id,
+                    "execution_status": args.status,
+                    "evidence": args.evidence,
+                }
+
+            else:
+                raise ValueError("Unsupported decision action")
+
+        original_history = HISTORY_FILE.read_bytes()
+        separator = (
+            b""
+            if not original_history or original_history.endswith(bytes([10]))
+            else bytes([10])
+        )
+        _decision_records(events + [event])
+        event_line = json.dumps(event, ensure_ascii=False).encode("utf-8") + bytes([10])
+        _write_files_transactionally({
+            HISTORY_FILE: original_history + separator + event_line
+        })
+
+        print("DECISION EVENT RECORDED:", decision_id, action.upper())
+        return 0
+
+    except (OSError, ValueError, TypeError, StopIteration) as exc:
+        print("DECISION: BLOCKED:", exc)
+        return 1
 
 
 def _remediation_records(events, mission_id=None):
@@ -1987,6 +2921,10 @@ def _validate_draft_data(data, existing_ids):
     if data.get("closure_approval_required") is not True:
         raise ValueError("closure_approval_required must be true.")
 
+    existing_work_policy = str(data.get("existing_work_first_policy", "DISABLED")).upper()
+    if existing_work_policy not in EXISTING_WORK_FIRST_POLICIES:
+        raise ValueError("existing_work_first_policy must be ENABLED or DISABLED")
+
     return {
         "id": mission_id,
         "title": title.strip(),
@@ -2003,6 +2941,7 @@ def _validate_draft_data(data, existing_ids):
             "stages": plan["stages"],
         },
         "closure_approval_required": True,
+        "existing_work_first_policy": existing_work_policy,
     }
 
 
@@ -2061,6 +3000,65 @@ def _write_files_transactionally(updates):
                 pass
 
 
+
+
+def _validate_mission_dependency_graph(missions):
+    """Validate mission references and reject dependency cycles."""
+    records = {}
+
+    for mission in missions:
+        if not isinstance(mission, dict):
+            raise ValueError("Every mission must be an object.")
+
+        mission_id = mission.get("id")
+        if mission_id is None or isinstance(mission_id, bool):
+            raise ValueError("Every mission requires a valid ID.")
+
+        key = str(mission_id)
+        if key in records:
+            raise ValueError(f"Duplicate mission ID: {key}")
+        records[key] = mission
+
+    graph = {}
+    for key, mission in records.items():
+        dependencies = mission.get("depends_on", [])
+        if not isinstance(dependencies, list):
+            raise ValueError(f"Mission {key}: depends_on must be a list.")
+
+        normalized = [str(item) for item in dependencies]
+        if len(normalized) != len(set(normalized)):
+            raise ValueError(f"Mission {key}: duplicate dependencies.")
+
+        for dependency_id in normalized:
+            if dependency_id == key:
+                raise ValueError(f"Mission {key} cannot depend on itself.")
+            if dependency_id not in records:
+                raise ValueError(
+                    f"Mission {key}: dependency {dependency_id} does not exist."
+                )
+
+        graph[key] = normalized
+
+    visiting = set()
+    visited = set()
+
+    def visit(mission_id):
+        if mission_id in visiting:
+            raise ValueError(
+                f"Circular mission dependency detected at {mission_id}."
+            )
+        if mission_id in visited:
+            return
+
+        visiting.add(mission_id)
+        for dependency_id in graph[mission_id]:
+            visit(dependency_id)
+        visiting.remove(mission_id)
+        visited.add(mission_id)
+
+    for mission_id in graph:
+        visit(mission_id)
+
 def command_add_mission(args):
     errors, _state, events = verify()
     if errors:
@@ -2079,6 +3077,9 @@ def command_add_mission(args):
         }
 
         mission = _validate_draft_data(data, existing_ids)
+        _validate_mission_dependency_graph(
+            [*catalog.get("missions", []), mission]
+        )
 
         event = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -2141,6 +3142,8 @@ def command_approve_mission(args):
             print(f"MISSION NOT FOUND: {args.mission_id}")
             return 1
 
+        _validate_mission_dependency_graph(catalog.get("missions", []))
+
         if (
             mission.get("status") != "DRAFT"
             or mission.get("approval") != "PENDING"
@@ -2194,6 +3197,458 @@ def command_approve_mission(args):
     print("HISTORY EVENT: MISSION_APPROVED")
     return 0
 
+
+def command_activate_mission(args):
+    errors, _state, _events = verify()
+    if errors:
+        print("ACTIVATE MISSION: BLOCKED")
+        for error in errors:
+            print("ERROR:", error)
+        return 1
+
+    try:
+        approval_text = str(args.approval).strip()
+        if not approval_text:
+            raise ValueError("Explicit activation approval is required.")
+
+        catalog = load_catalog()
+        state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        history_text = HISTORY_FILE.read_text(encoding="utf-8")
+        history_events = load_history()
+
+        active_state = state.get("active_mission")
+        if not isinstance(active_state, dict):
+            raise ValueError("Current active mission state is invalid.")
+
+        active_id = str(active_state.get("id"))
+        missions = catalog.get("missions", [])
+        _validate_mission_dependency_graph(missions)
+        previous_mission = next(
+            (
+                item for item in missions
+                if isinstance(item, dict)
+                and str(item.get("id")) == active_id
+            ),
+            None,
+        )
+        if previous_mission is None:
+            raise ValueError("Previous active mission is missing from catalog.")
+
+        target = next(
+            (
+                item for item in missions
+                if isinstance(item, dict)
+                and str(item.get("id")) == str(args.mission_id)
+            ),
+            None,
+        )
+        if target is None:
+            raise ValueError(f"MISSION NOT FOUND: {args.mission_id}")
+
+        if (
+            target.get("status") != "APPROVED"
+            or target.get("approval") != "APPROVED"
+        ):
+            raise ValueError("Target mission must be explicitly APPROVED.")
+
+        if str(target.get("id")) == active_id:
+            raise ValueError("Target mission is already the active mission.")
+
+        for dependency_id in target.get("depends_on", []):
+            dependency = next(
+                (
+                    item for item in missions
+                    if isinstance(item, dict)
+                    and str(item.get("id")) == str(dependency_id)
+                ),
+                None,
+            )
+            if dependency is None:
+                raise ValueError(
+                    f"Mission dependency {dependency_id} does not exist."
+                )
+            if str(dependency.get("status", "")).upper() != "CLOSED":
+                raise ValueError(
+                    f"Mission dependency {dependency_id} is not CLOSED."
+                )
+
+        if str(previous_mission.get("status", "")).upper() != "CLOSED":
+            raise ValueError("Previous catalog mission is not CLOSED.")
+
+        if str(active_state.get("status", "")).upper() != "CLOSED":
+            raise ValueError("The current active mission must be CLOSED.")
+
+        stages = target.get("stages")
+        if not isinstance(stages, list) or not stages:
+            raise ValueError("Target mission must contain at least one stage.")
+
+        stage_ids = []
+        for stage in stages:
+            if not isinstance(stage, dict):
+                raise ValueError("Every mission stage must be an object.")
+            stage_id = stage.get("id")
+            if not isinstance(stage_id, str) or not stage_id.strip():
+                raise ValueError("Every mission stage needs a non-empty ID.")
+            if stage_id in stage_ids:
+                raise ValueError(f"Duplicate mission stage ID: {stage_id}")
+            stage_ids.append(stage_id)
+            if str(stage.get("status", "")).upper() != "PENDING":
+                raise ValueError(
+                    f"Stage {stage_id} must be PENDING before activation."
+                )
+
+        # Immutable snapshot: preserve the prior mission and its catalog record.
+        snapshot = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "event": "MISSION_STATE_SNAPSHOT",
+            "snapshot_version": 1,
+            "mission_id": active_id,
+            "active_mission": json.loads(json.dumps(active_state)),
+            "catalog_mission": json.loads(json.dumps(previous_mission)),
+            "next_action": json.loads(
+                json.dumps(state.get("next_action"))
+            ),
+        }
+
+        updated_catalog = json.loads(json.dumps(catalog))
+        updated_target = None
+        for index, item in enumerate(updated_catalog["missions"]):
+            if str(item.get("id")) == str(args.mission_id):
+                updated_target = dict(item)
+                updated_target["status"] = "ACTIVE"
+                updated_target["stages"] = [
+                    dict(stage) for stage in item["stages"]
+                ]
+                updated_target["stages"][0]["status"] = "ACTIVE"
+                for stage in updated_target["stages"][1:]:
+                    stage["status"] = "PENDING"
+                updated_catalog["missions"][index] = updated_target
+                break
+
+        if updated_target is None:
+            raise ValueError("Target mission disappeared during activation.")
+
+        updated_catalog["active_mission_id"] = updated_target["id"]
+
+        first_stage = updated_target["stages"][0]
+        first_stage_id = first_stage["id"]
+        stage_description = (
+            first_stage.get("description")
+            or first_stage.get("title")
+            or first_stage_id
+        )
+
+        updated_state = json.loads(json.dumps(state))
+        updated_state["active_mission"] = {
+            "id": updated_target["id"],
+            "title": updated_target["title"],
+            "status": "ACTIVE",
+            "current_stage": first_stage_id,
+            "closure_approved": False,
+        }
+        updated_state["next_action"] = {
+            "id": first_stage_id,
+            "description": stage_description,
+            "status": "IN_PROGRESS",
+        }
+
+        timestamp = datetime.now(timezone.utc).isoformat()
+        baseline_event = {
+            "timestamp": timestamp,
+            "event": "MISSION_BASELINE_APPROVED",
+            "mission_id": updated_target["id"],
+            "title": updated_target["title"],
+            "approval": approval_text,
+        }
+        activation_event = {
+            "timestamp": timestamp,
+            "event": "MISSION_ACTIVATED",
+            "mission_id": updated_target["id"],
+            "title": updated_target["title"],
+            "approval": approval_text,
+            "snapshot_mission_id": active_id,
+        }
+
+        additions = [snapshot, baseline_event, activation_event]
+        if history_text and not history_text.endswith("\n"):
+            history_text += "\n"
+        history_text += "".join(
+            json.dumps(event, ensure_ascii=False) + "\n"
+            for event in additions
+        )
+
+        updates = {
+            STATE_FILE: (
+                json.dumps(updated_state, ensure_ascii=False, indent=2) + "\n"
+            ).encode("utf-8"),
+            CATALOG_FILE: (
+                json.dumps(updated_catalog, ensure_ascii=False, indent=2) + "\n"
+            ).encode("utf-8"),
+            HISTORY_FILE: history_text.encode("utf-8"),
+        }
+        _write_files_transactionally(updates)
+
+    except (
+        OSError, json.JSONDecodeError, TypeError, ValueError, RuntimeError
+    ) as exc:
+        print(f"ACTIVATE MISSION: REJECTED - {exc}")
+        return 1
+
+    print("MISSION ACTIVATED:", updated_target["id"])
+    print("STATUS: ACTIVE")
+    print("FIRST STAGE:", first_stage_id)
+    print("PREVIOUS MISSION SNAPSHOT: RECORDED")
+    print("HISTORY EVENTS: 3")
+    return 0
+
+
+
+def command_mission_switch(args):
+    errors, _verified_state, _verified_events = verify()
+    if errors:
+        print("MISSION SWITCH: BLOCKED")
+        for error in errors:
+            print("ERROR:", error)
+        return 1
+
+    try:
+        target_id = str(args.mission_id)
+        catalog = load_catalog()
+        state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        history_text = HISTORY_FILE.read_text(encoding="utf-8")
+        missions = catalog.get("missions", [])
+        _validate_mission_dependency_graph(missions)
+
+        current = state.get("active_mission")
+        if not isinstance(current, dict):
+            raise ValueError("Current mission state is invalid.")
+
+        current_id = str(current.get("id"))
+        source = next(
+            (m for m in missions if str(m.get("id")) == current_id), None
+        )
+        target = next(
+            (m for m in missions if str(m.get("id")) == target_id), None
+        )
+        if source is None or target is None:
+            raise ValueError("Current or target mission is missing from catalog.")
+        if current_id == target_id:
+            print("MISSION SWITCH: ALREADY CURRENT")
+            return 0
+        if target.get("status") == "CLOSED":
+            raise ValueError("A CLOSED mission cannot be resumed or activated.")
+
+        for dependency_id in target.get("depends_on", []):
+            dependency = next(
+                (m for m in missions if str(m.get("id")) == str(dependency_id)),
+                None,
+            )
+            if dependency is None or dependency.get("status") != "CLOSED":
+                raise ValueError(
+                    f"Mission dependency {dependency_id} must be CLOSED."
+                )
+
+        updated_catalog = json.loads(json.dumps(catalog))
+        updated_state = json.loads(json.dumps(state))
+        updated_missions = updated_catalog["missions"]
+        updated_source = next(
+            m for m in updated_missions if str(m.get("id")) == current_id
+        )
+        updated_target = next(
+            m for m in updated_missions if str(m.get("id")) == target_id
+        )
+
+        additions = []
+        timestamp = datetime.now(timezone.utc).isoformat()
+
+        if current.get("status") == "ACTIVE":
+            if updated_source.get("status") != "ACTIVE":
+                raise ValueError("Current mission catalog status is inconsistent.")
+
+            updated_source["paused_snapshot"] = {
+                "version": 1,
+                "active_mission": json.loads(json.dumps(current)),
+                "next_action": json.loads(json.dumps(state.get("next_action"))),
+            }
+            updated_source["status"] = "PAUSED"
+            updated_state["active_mission"]["status"] = "PAUSED"
+            additions.append({
+                "timestamp": timestamp,
+                "event": "MISSION_PAUSED",
+                "mission_id": current.get("id"),
+                "current_stage": current.get("current_stage"),
+                "snapshot_version": 1,
+            })
+
+        elif current.get("status") == "CLOSED":
+            if updated_source.get("status") != "CLOSED":
+                raise ValueError("CLOSED mission catalog state is inconsistent.")
+        else:
+            raise ValueError("Only ACTIVE or CLOSED current missions can be switched.")
+
+        if updated_target.get("status") == "PAUSED":
+            snapshot = updated_target.get("paused_snapshot")
+            if not isinstance(snapshot, dict) or snapshot.get("version") != 1:
+                raise ValueError("Target paused mission has no valid snapshot.")
+
+            saved_mission = snapshot.get("active_mission")
+            saved_action = snapshot.get("next_action")
+            if (
+                not isinstance(saved_mission, dict)
+                or str(saved_mission.get("id")) != target_id
+                or saved_mission.get("status") != "ACTIVE"
+                or not isinstance(saved_action, dict)
+            ):
+                raise ValueError("Target paused mission snapshot is inconsistent.")
+
+            restored_mission = json.loads(json.dumps(saved_mission))
+            restored_action = json.loads(json.dumps(saved_action))
+            updated_target["status"] = "ACTIVE"
+            updated_target.pop("paused_snapshot", None)
+            updated_state["active_mission"] = restored_mission
+            updated_state["next_action"] = restored_action
+
+            additions.append({
+                "timestamp": timestamp,
+                "event": "MISSION_RESUMED",
+                "mission_id": target_id,
+                "current_stage": restored_mission.get("current_stage"),
+                "snapshot_version": 1,
+            })
+
+        elif (
+            updated_target.get("status") == "APPROVED"
+            and updated_target.get("approval") == "APPROVED"
+        ):
+            stages = updated_target.get("stages")
+            if not isinstance(stages, list) or not stages:
+                raise ValueError("Target mission must contain stages.")
+
+            ids = []
+            for stage in stages:
+                if not isinstance(stage, dict):
+                    raise ValueError("Mission stages must be objects.")
+                stage_id = stage.get("id")
+                if not isinstance(stage_id, str) or not stage_id.strip():
+                    raise ValueError("Every stage requires a non-empty ID.")
+                if stage_id in ids:
+                    raise ValueError(f"Duplicate stage ID: {stage_id}")
+                ids.append(stage_id)
+                if stage.get("status") != "PENDING":
+                    raise ValueError(f"Stage {stage_id} must be PENDING.")
+
+            updated_target["status"] = "ACTIVE"
+            first_stage = updated_target["stages"][0]
+            for index, stage in enumerate(updated_target["stages"]):
+                stage["status"] = "ACTIVE" if index == 0 else "PENDING"
+
+            first_id = first_stage["id"]
+            updated_state["active_mission"] = {
+                "id": updated_target["id"],
+                "title": updated_target["title"],
+                "status": "ACTIVE",
+                "current_stage": first_id,
+                "closure_approved": False,
+            }
+            updated_state["next_action"] = {
+                "id": first_id,
+                "description": (
+                    first_stage.get("description")
+                    or first_stage.get("title")
+                    or first_id
+                ),
+                "status": "IN_PROGRESS",
+            }
+
+            approval_text = str(getattr(args, "approval", "")).strip()
+            if not approval_text:
+                raise ValueError("Explicit approval is required to start an APPROVED mission.")
+
+            additions.extend([
+                {
+                    "timestamp": timestamp,
+                    "event": "MISSION_BASELINE_APPROVED",
+                    "mission_id": updated_target["id"],
+                    "title": updated_target["title"],
+                    "approval": approval_text,
+                },
+                {
+                    "timestamp": timestamp,
+                    "event": "MISSION_ACTIVATED",
+                    "mission_id": updated_target["id"],
+                    "title": updated_target["title"],
+                    "approval": approval_text,
+                    "switch_from_mission_id": current_id,
+                },
+            ])
+        else:
+            raise ValueError("Target mission must be APPROVED or PAUSED.")
+
+        updated_catalog["active_mission_id"] = updated_target["id"]
+        additions.append({
+            "timestamp": timestamp,
+            "event": "MISSION_SWITCHED",
+            "from_mission_id": current.get("id"),
+            "to_mission_id": updated_target["id"],
+        })
+
+        if history_text and not history_text.endswith("\n"):
+            history_text += "\n"
+        history_text += "".join(
+            json.dumps(event, ensure_ascii=False) + "\n"
+            for event in additions
+        )
+
+        updates = {
+            STATE_FILE: (
+                json.dumps(updated_state, ensure_ascii=False, indent=2) + "\n"
+            ).encode("utf-8"),
+            CATALOG_FILE: (
+                json.dumps(updated_catalog, ensure_ascii=False, indent=2) + "\n"
+            ).encode("utf-8"),
+            HISTORY_FILE: history_text.encode("utf-8"),
+        }
+        _write_files_transactionally(updates)
+
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError) as exc:
+        print(f"MISSION SWITCH: REJECTED - {exc}")
+        return 1
+
+    print("MISSION SWITCH: COMPLETED")
+    print("CURRENT MISSION:", updated_state["active_mission"]["id"])
+    print("CURRENT STAGE:", updated_state["active_mission"]["current_stage"])
+    print("STATUS:", updated_state["active_mission"]["status"])
+    return 0
+
+
+def command_mission_current(_args):
+    errors, state, _events = verify()
+    if errors:
+        print("MISSION CURRENT: BLOCKED")
+        for error in errors:
+            print("ERROR:", error)
+        return 1
+
+    current = state["active_mission"]
+    print("CURRENT MISSION:", current["id"], "-", current.get("title", ""))
+    print("STATUS:", current["status"])
+    print("CURRENT STAGE:", current.get("current_stage"))
+    catalog = load_catalog()
+    paused = [
+        item for item in catalog.get("missions", [])
+        if isinstance(item, dict) and item.get("status") == "PAUSED"
+    ]
+    print("PAUSED MISSIONS:", len(paused))
+    for item in paused:
+        snapshot = item.get("paused_snapshot", {})
+        saved = snapshot.get("active_mission", {}) if isinstance(snapshot, dict) else {}
+        print(
+            "-", item.get("id"), item.get("title", ""),
+            "| stage:", saved.get("current_stage", "UNKNOWN")
+        )
+    return 0
+
+
 def command_verify(_args):
     errors, state, events = verify()
 
@@ -2243,11 +3698,54 @@ def main():
     approve_parser.add_argument("mission_id")
     approve_parser.set_defaults(handler=command_approve_mission)
 
+    activate_parser = subparsers.add_parser(
+        "activate-mission",
+        help="Activate an approved mission after the current mission is closed",
+    )
+    activate_parser.add_argument("mission_id")
+    activate_parser.add_argument(
+        "--approval",
+        required=True,
+        help="Explicit user approval for mission activation",
+    )
+    activate_parser.set_defaults(handler=command_activate_mission)
+
+    mission_parser = subparsers.add_parser(
+        "mission", help="Switch or inspect the current mission"
+    )
+    mission_sub = mission_parser.add_subparsers(dest="mission_action", required=True)
+
+    mission_switch = mission_sub.add_parser("switch")
+    mission_switch.add_argument("--id", dest="mission_id", required=True)
+    mission_switch.add_argument("--approval", default="")
+    mission_switch.set_defaults(handler=command_mission_switch)
+
+    mission_sub.add_parser("current").set_defaults(handler=command_mission_current)
+
     show_parser = subparsers.add_parser(
         "show-mission", help="Show one mission by ID"
     )
     show_parser.add_argument("mission_id")
     show_parser.set_defaults(handler=command_show_mission)
+
+    policy_parser = subparsers.add_parser(
+        "set-existing-work-policy",
+        help="Set the independent Existing Work First policy for a mission",
+    )
+    policy_parser.add_argument("--mission-id", required=True)
+    policy_parser.add_argument("--policy", required=True, choices=EXISTING_WORK_FIRST_POLICIES)
+    policy_parser.add_argument("--approval", required=True)
+    policy_parser.set_defaults(handler=command_set_existing_work_policy)
+
+    existing_assessment_parser = subparsers.add_parser(
+        "record-existing-work-assessment",
+        help="Record the Existing Work First assessment for the active current stage",
+    )
+    existing_assessment_parser.add_argument("--mission-id", required=True)
+    existing_assessment_parser.add_argument("--stage-id", required=True)
+    existing_assessment_parser.add_argument("--assessment", required=True,
+        help="JSON assessment with source statuses, reusable work, gaps and limitations")
+    existing_assessment_parser.set_defaults(handler=command_record_existing_work_assessment)
 
     evidence_parser = subparsers.add_parser(
         "record-stage-evidence",
@@ -2274,12 +3772,12 @@ def main():
 
     plan_parser = subparsers.add_parser(
         "record-technical-plan",
-        help="Record the six-stage technical plan pending explicit approval",
+        help="Record a technical plan pending explicit approval",
     )
     plan_parser.add_argument(
         "--plan",
         required=True,
-        help="JSON list containing exactly six technical stages",
+        help="JSON list containing the mission technical stages",
     )
     plan_parser.set_defaults(handler=command_record_technical_plan)
 
@@ -2331,6 +3829,66 @@ def main():
     remediation_scope_freeze = remediation_sub.add_parser("scope-freeze")
     remediation_scope_freeze.add_argument("--id", required=True)
     remediation_scope_freeze.set_defaults(handler=command_remediation)
+
+
+    decision_parser = subparsers.add_parser(
+        "decision", help="Manage independent mission decisions"
+    )
+    decision_sub = decision_parser.add_subparsers(
+        dest="action", required=True
+    )
+
+    decision_add = decision_sub.add_parser("add")
+    decision_add.add_argument("--mission-id", type=int, required=True)
+    decision_add.add_argument("--decision-id", required=True)
+    decision_add.add_argument("--title", required=True)
+    decision_add.add_argument("--description", required=True)
+    decision_add.add_argument("--rationale", required=True)
+    decision_add.set_defaults(handler=command_decision)
+
+    decision_approve = decision_sub.add_parser("approve")
+    decision_approve.add_argument("--mission-id", type=int, required=True)
+    decision_approve.add_argument("--decision-id", required=True)
+    decision_approve.add_argument("--approval", required=True)
+    decision_approve.set_defaults(handler=command_decision)
+
+    decision_reject = decision_sub.add_parser("reject")
+    decision_reject.add_argument("--mission-id", type=int, required=True)
+    decision_reject.add_argument("--decision-id", required=True)
+    decision_reject.add_argument("--reason", required=True)
+    decision_reject.set_defaults(handler=command_decision)
+
+    decision_execution = decision_sub.add_parser("execution")
+    decision_execution.add_argument("--mission-id", type=int, required=True)
+    decision_execution.add_argument("--decision-id", required=True)
+    decision_execution.add_argument(
+        "--status", choices=("IN_PROGRESS", "COMPLETED", "FAILED"),
+        required=True,
+    )
+    decision_execution.add_argument("--evidence", required=True)
+    decision_execution.set_defaults(handler=command_decision)
+
+    decision_list = decision_sub.add_parser("list")
+    decision_list.add_argument("--mission-id", type=int)
+    decision_list.set_defaults(handler=command_decision)
+
+    gate_parser = subparsers.add_parser(
+        "gate-transition",
+        help="Record an append-only Gate lifecycle transition",
+    )
+    gate_parser.add_argument("--mission-id", type=int, required=True)
+    gate_parser.add_argument("--gate-id", required=True)
+    gate_parser.add_argument("--stage-id", required=True)
+    gate_parser.add_argument("--gate-type", required=True)
+    gate_parser.add_argument("--status", choices=GATE_STATUSES, required=True)
+    gate_parser.add_argument("--reason", default="")
+    gate_parser.add_argument("--blockers", nargs="*", default=[])
+    gate_parser.add_argument("--conditions", nargs="*", default=[])
+    gate_parser.add_argument("--readiness-evidence", default="")
+    gate_parser.add_argument("--execution-evidence", default="")
+    gate_parser.add_argument("--verification-evidence", default="")
+    gate_parser.add_argument("--approval", default="")
+    gate_parser.set_defaults(handler=command_gate_transition)
 
     accept_parser = subparsers.add_parser(
         "accept-stage",

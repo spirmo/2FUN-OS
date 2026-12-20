@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "project": "2FUN",
-  "active_mission_id": 1,
+  "active_mission_id": 2,
   "missions": [
     {
       "id": 1,
@@ -236,6 +236,197 @@
         ]
       },
       "closure_approval_required": true
+    },
+    {
+      "id": 2,
+      "title": "Build, Validate and Launch the 2FUN Blockchain Network",
+      "status": "ACTIVE",
+      "approval": "APPROVED",
+      "depends_on": [
+        1
+      ],
+      "scope": {
+        "in_scope": [
+          "Define and document blockchain requirements, protocol decisions and architecture.",
+          "Implement blockchain core, consensus, block validation, fork and reorganization handling.",
+          "Implement nodes, peer-to-peer networking, discovery, synchronization and recovery.",
+          "Implement transaction execution, signature validation, state management and smart contract runtime.",
+          "Implement the 2FUNC token and issuance contract subject to separately approved economic policies.",
+          "Implement wallet, key management, signing, addresses and RPC interfaces.",
+          "Integrate the real blockchain network with Financial Core through the existing Blockchain Gateway boundary.",
+          "Preserve Native Ledger as the sole official financial ledger and implement on-chain reconciliation.",
+          "Implement blockchain explorer, monitoring, observability and operational tooling.",
+          "Deploy and validate a multi-node Testnet.",
+          "Perform independent security audit and network hardening.",
+          "Prepare Mainnet and proceed to its launch only after the required independent approval gates.",
+          "Stabilize network operations and prepare the public release."
+        ],
+        "out_of_scope": [
+          "Creating a parallel financial ledger, value ledger or independent value engine.",
+          "Changing or weakening any CLOSED mission stage or CLOSED remediation guarantee.",
+          "Treating POINT as a transferable or spendable on-chain asset.",
+          "Exposing confidential base prices, ratios, coefficients or calculation details.",
+          "Treating unresolved economic or protocol decisions as approved production rules.",
+          "Assuming exchange liquidity, market listing or exchange operations are guaranteed by blockchain launch.",
+          "Deploying Mainnet, issuing production tokens or publicly releasing the network without their required explicit approval gates."
+        ]
+      },
+      "stages": [
+        {
+          "id": "M2-01",
+          "title": "Blockchain Requirements & Decisions",
+          "acceptance": [
+            "Blockchain requirements and unresolved decisions are documented.",
+            "Chain architecture, network type, consensus, account and transaction models are decided or explicitly gated.",
+            "Token standard, supply policy, administrative powers, fee policy and finality requirements are documented.",
+            "No unresolved economic parameter is treated as an approved production rule."
+          ],
+          "status": "ACTIVE"
+        },
+        {
+          "id": "M2-02",
+          "title": "Blockchain Architecture & Protocol Specification",
+          "acceptance": [
+            "Protocol specification is documented and reviewed.",
+            "Block and transaction structures, network identity and validation rules are specified.",
+            "Security model, finality model and fork or reorganization behavior are specified.",
+            "Financial Core integration boundary through Blockchain Gateway is documented."
+          ],
+          "status": "PENDING"
+        },
+        {
+          "id": "M2-03",
+          "title": "Blockchain Core & Consensus",
+          "acceptance": [
+            "Blockchain core implementation is completed.",
+            "Block production and validation rules are implemented and tested.",
+            "Consensus and chain selection behavior are implemented and tested.",
+            "Fork, reorganization and recovery behavior are tested."
+          ],
+          "status": "PENDING"
+        },
+        {
+          "id": "M2-04",
+          "title": "Node & P2P Network",
+          "acceptance": [
+            "Blockchain node implementation is completed.",
+            "Peer discovery and secure peer communication are implemented.",
+            "Transaction and block propagation are tested.",
+            "Node synchronization, restart and recovery are validated."
+          ],
+          "status": "PENDING"
+        },
+        {
+          "id": "M2-05",
+          "title": "Transaction Execution & Smart Contract Runtime",
+          "acceptance": [
+            "Transaction execution and signature validation are implemented.",
+            "State transition and persistence rules are tested.",
+            "Smart contract execution environment is implemented and validated.",
+            "Invalid transactions and unauthorized state changes are rejected."
+          ],
+          "status": "PENDING"
+        },
+        {
+          "id": "M2-06",
+          "title": "2FUNC Token & Issuance Contract",
+          "acceptance": [
+            "2FUNC token contract is implemented against an approved specification.",
+            "Supply limits and issuance controls are enforced by the contract.",
+            "Staged issuance follows only separately approved amounts, conditions and policies.",
+            "Unauthorized issuance and administrative operations are rejected and auditable."
+          ],
+          "status": "PENDING"
+        },
+        {
+          "id": "M2-07",
+          "title": "Wallet, Keys & RPC",
+          "acceptance": [
+            "Wallet and address functionality is implemented and tested.",
+            "Secure key generation, storage and signing controls are validated.",
+            "RPC interfaces and developer tooling are implemented.",
+            "Key recovery and operational security procedures are documented and tested."
+          ],
+          "status": "PENDING"
+        },
+        {
+          "id": "M2-08",
+          "title": "Financial Core & Native Ledger Integration",
+          "acceptance": [
+            "Existing Blockchain Gateway is connected to a real blockchain node.",
+            "Submission, transaction identity and authenticated confirmation evidence are validated.",
+            "Reservation, fees, failures, reorganization and recovery are tested.",
+            "Outbox idempotency and Native Ledger reconciliation are preserved and verified.",
+            "No parallel financial ledger is introduced."
+          ],
+          "status": "PENDING"
+        },
+        {
+          "id": "M2-09",
+          "title": "Blockchain Explorer & Network Observability",
+          "acceptance": [
+            "Blocks, transactions and addresses can be inspected through the explorer.",
+            "Node health, synchronization and network status are observable.",
+            "Operational events and errors are recorded and traceable.",
+            "Public interfaces do not expose confidential economic information."
+          ],
+          "status": "PENDING"
+        },
+        {
+          "id": "M2-10",
+          "title": "Testnet Deployment",
+          "acceptance": [
+            "Multi-node Testnet is deployed after its approval gate.",
+            "Real network transactions and block synchronization are validated.",
+            "Test contract deployment and test issuance are validated.",
+            "Node failure, restart, recovery and network interruption scenarios pass.",
+            "Testnet evidence is recorded independently of stage status."
+          ],
+          "status": "PENDING"
+        },
+        {
+          "id": "M2-11",
+          "title": "Security Audit & Network Hardening",
+          "acceptance": [
+            "Independent security audit is completed.",
+            "Critical and high-severity findings are resolved or explicitly dispositioned.",
+            "Key management, node security and consensus risks are assessed.",
+            "Load, outage, failure and recovery tests are completed.",
+            "Security audit approval gate is satisfied before Mainnet readiness."
+          ],
+          "status": "PENDING"
+        },
+        {
+          "id": "M2-12",
+          "title": "Mainnet Readiness & Launch",
+          "acceptance": [
+            "Genesis configuration and production network parameters are finalized.",
+            "Release version, infrastructure, administrative keys and operational controls are validated.",
+            "Supply and issuance rules are confirmed against approved policies.",
+            "Mainnet readiness evidence and independent approval are recorded.",
+            "Mainnet deployment occurs only after explicit authorization."
+          ],
+          "status": "PENDING"
+        },
+        {
+          "id": "M2-13",
+          "title": "Operational Stabilization & Public Release",
+          "acceptance": [
+            "Production network stability and monitoring are validated.",
+            "Operational incident, recovery and support procedures are documented.",
+            "Public documentation and developer tools are prepared.",
+            "Public release receives its separate approval.",
+            "Public network release is distinguished from exchange liquidity or market listing."
+          ],
+          "status": "PENDING"
+        }
+      ],
+      "technical_stage_plan": {
+        "status": "PENDING_APPROVAL",
+        "stages": []
+      },
+      "closure_approval_required": true,
+      "existing_work_first_policy": "ENABLED"
     }
   ],
   "catalog_rules": {

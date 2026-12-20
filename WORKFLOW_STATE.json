@@ -2,26 +2,16 @@
   "schema_version": 1,
   "project": "2FUN",
   "active_mission": {
-    "id": 1,
-    "title": "Complete the 2FUNC core and its value, recording, supply, and release-preparation mechanisms",
-    "status": "CLOSED",
-    "closure_approved": true,
-    "current_stage": "FINAL_ASSESSMENT_MISSION_APPROVAL",
-    "acceptance_criteria": {
-      "core_components_implemented": "VERIFIED",
-      "central_uvi_and_database_integration": "VERIFIED",
-      "value_calculations_and_transaction_records": "VERIFIED",
-      "idempotency_and_duplicate_handling": "VERIFIED",
-      "approved_supply_and_release_rules": "VERIFIED",
-      "relevant_tests": "VERIFIED",
-      "documentation_and_release_readiness": "VERIFIED",
-      "user_closure_approval": "APPROVED"
-    }
+    "id": 2,
+    "title": "Build, Validate and Launch the 2FUN Blockchain Network",
+    "status": "ACTIVE",
+    "current_stage": "M2-01",
+    "closure_approved": false
   },
   "next_action": {
-    "id": "FINAL_ASSESSMENT_MISSION_APPROVAL",
-    "description": "Mission 1 closed with documented release limitations.",
-    "status": "COMPLETED"
+    "id": "M2-01",
+    "description": "Blockchain Requirements & Decisions",
+    "status": "IN_PROGRESS"
   },
   "rules": {
     "single_active_mission": true,
