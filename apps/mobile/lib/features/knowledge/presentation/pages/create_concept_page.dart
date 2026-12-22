@@ -19,6 +19,7 @@ class _CreateConceptPageState extends State<CreateConceptPage> {
   final LanguageService languageService = LanguageService();
 
   final Map<String, TextEditingController> controllers = {};
+  bool _isSubmitting = false;
 
   final List<String> fields = [
 
@@ -88,69 +89,77 @@ class _CreateConceptPageState extends State<CreateConceptPage> {
   }
 
   Future<void> _saveConcept() async {
-  final Map<String, String> items = {};
+    if (_isSubmitting) return;
 
-  for (final key in fields) {
-    items[key] = controllers[key]!.text.trim();
-  }
+    final Map<String, String> items = {};
 
-  final requiredKeys = fields.take(11);
+    for (final key in fields) {
+      items[key] = controllers[key]!.text.trim();
+    }
 
-  for (final key in requiredKeys) {
-    if (items[key]!.isEmpty) {
+    final requiredKeys = fields.take(11);
+
+    for (final key in requiredKeys) {
+      if (items[key]!.isEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text("Required field missing: $key"),
+          ),
+        );
+        return;
+      }
+    }
+
+    setState(() {
+      _isSubmitting = true;
+    });
+
+    try {
+      final payload = {
+        "creator_user_code": "mobile_user",
+        "title": items["persian_title"],
+        "domain": items["domain"],
+        "items": items,
+        "source_mobile_id": "mobile_app",
+      };
+
+      final result = await ConceptApiService().submitConcept(
+        payload: payload,
+      );
+
+      if (!mounted) return;
+
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            "Required field missing: $key",
+            "Concept submitted: ${result["concept_code"]}",
           ),
         ),
       );
-      return;
+
+      Navigator.pop(context, true);
+    } on ConceptApiException catch (error) {
+      if (!mounted) return;
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(error.message)),
+      );
+    } catch (error) {
+      if (!mounted) return;
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text("خطای غیرمنتظره هنگام ثبت Concept: $error"),
+        ),
+      );
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isSubmitting = false;
+        });
+      }
     }
   }
-
-
-  final payload = {
-
-    "creator_user_code":
-        "mobile_user",
-
-    "title":
-        items["persian_title"],
-
-    "domain":
-        items["domain"],
-
-    "items":
-        items,
-
-    "source_mobile_id":
-        "mobile_app",
-  };
-
-
-  final result =
-      await ConceptApiService()
-          .submitConcept(
-            payload: payload,
-          );
-
-
-  ScaffoldMessenger.of(context).showSnackBar(
-    SnackBar(
-      content: Text(
-        "Submitted: ${result["status"]}",
-      ),
-    ),
-  );
-
-
-  Navigator.pop(
-    context,
-    true,
-  );
-}
-   
 
   Widget field(
         String key, {
@@ -278,13 +287,11 @@ class _CreateConceptPageState extends State<CreateConceptPage> {
               width: double.infinity,
 
               child: ElevatedButton(
-                onPressed: _saveConcept,
+                onPressed: _isSubmitting ? null : _saveConcept,
 
-                child: Text(
-                  languageService.text(
-                    "save",
-                  ),
-                ),
+                child: _isSubmitting
+                    ? const Text("در حال ارسال...")
+                    : Text(languageService.text("save")),
               ),
             ),
           ],
