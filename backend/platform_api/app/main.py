@@ -31,7 +31,7 @@ app = FastAPI(
 
 @app.on_event("startup")
 async def startup():
-    run_migrations()
+    run_migrations(include_finance=False)
     run_concept_migration()
 
 app.include_router(auth_router)

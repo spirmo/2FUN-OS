@@ -21,6 +21,17 @@ class DatabaseMigrationTests(unittest.TestCase):
     def tearDown(self):
         self.engine.dispose()
 
+    def test_core_migrations_run_without_finance(self):
+        with patch.dict("sys.modules", {"financial_core": None}):
+            run_migrations(self.engine, include_finance=False)
+
+        tables = set(inspect(self.engine).get_table_names())
+
+        self.assertIn("ledger_meta", tables)
+        self.assertIn("uvi_ledger_entries", tables)
+        self.assertNotIn("release_stage_state", tables)
+        self.assertNotIn("daily_point_settlements", tables)
+
     def test_central_migrations_create_required_tables(self):
         run_migrations(self.engine)
 
@@ -140,7 +151,10 @@ class DatabaseMigrationTests(unittest.TestCase):
 
         self.assertEqual(
             calls.mock_calls,
-            [unittest.mock.call.central(), unittest.mock.call.concept()],
+            [
+                unittest.mock.call.central(include_finance=False),
+                unittest.mock.call.concept(),
+            ],
         )
 
 
