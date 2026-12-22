@@ -1,5 +1,8 @@
 
 import json
+import os
+import subprocess
+import sys
 import sqlite3
 import tempfile
 import unittest
@@ -20,11 +23,67 @@ from db.migrations.create_native_ledger_tables import (
 from db.migrations.create_uvi_ledger_tables import (
     run_migration as migrate_uvi_ledger,
 )
-from financial_core.settlement.daily_service import DailySettlementService
+try:
+    from financial_core.settlement.daily_service import DailySettlementService
+except ModuleNotFoundError as exc:
+    if exc.name != "financial_core":
+        raise
+    DailySettlementService = None
 from platform_core.universal_value.ledger.value_ledger import ValueLedger
 
 
 class DailySettlementIntentIdempotencyTests(unittest.TestCase):
+
+    def test_platform_api_imports_when_finance_is_unavailable(self):
+        script = r"""
+import sys
+from importlib.abc import MetaPathFinder
+
+class BlockFinance(MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "financial_core" or fullname.startswith("financial_core."):
+            raise ModuleNotFoundError(
+                "Finance blocked for isolation test",
+                name="financial_core",
+            )
+
+sys.meta_path.insert(0, BlockFinance())
+
+from app.main import app
+from app.settlement import routes
+from fastapi import HTTPException
+
+assert routes.SETTLEMENT_ENABLED is False
+assert any(
+    getattr(route, "path", None) == "/settlement/daily/intent"
+    for route in app.routes
+)
+
+try:
+    routes.get_daily_settlement_service()
+except HTTPException as exc:
+    assert exc.status_code == 503
+    assert exc.detail["status"] == "DISABLED"
+else:
+    raise AssertionError("Settlement must be DISABLED without Finance")
+"""
+        env = os.environ.copy()
+        env["PYTHONPATH"] = os.pathsep.join(
+            ["backend/platform_api", "."]
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=Path(__file__).resolve().parents[1],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            result.stdout + result.stderr,
+        )
+
 
     def test_route_delegates_intent_creation_to_finance_service(self):
         user = SimpleNamespace(id="test-user-001")
@@ -58,6 +117,8 @@ class DailySettlementIntentIdempotencyTests(unittest.TestCase):
         )
 
     def setUp(self):
+        if DailySettlementService is None:
+            self.skipTest("Finance settlement service is unavailable")
         self.temp_dir = tempfile.TemporaryDirectory()
         self.db_path = str(Path(self.temp_dir.name) / "api_test.db")
 

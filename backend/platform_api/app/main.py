@@ -19,7 +19,10 @@ from fastapi import FastAPI
 from app.auth.routes import router as auth_router
 from app.diagnostic.routes import router as diagnostic_router
 from app.channel.routes import router as channel_router
-from app.settlement.routes import router as daily_settlement_router
+from app.settlement.routes import (
+    router as daily_settlement_router,
+    SETTLEMENT_ENABLED,
+)
 
 app = FastAPI(
     title="2FUN Platform API",
@@ -48,5 +51,6 @@ async def root():
 @app.get("/health")
 async def health():
     return {
-        "status": "healthy"
+        "status": "healthy",
+        "settlement": "ENABLED" if SETTLEMENT_ENABLED else "DISABLED",
     }

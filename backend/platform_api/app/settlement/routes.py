@@ -8,7 +8,14 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from app.auth.dependencies import get_current_user
-from financial_core.settlement.daily_service import DailySettlementService
+try:
+    from financial_core.settlement.daily_service import DailySettlementService
+except ModuleNotFoundError as exc:
+    if exc.name != "financial_core":
+        raise
+    DailySettlementService = None
+
+SETTLEMENT_ENABLED = DailySettlementService is not None
 from platform_core.universal_value.ledger.value_ledger import ValueLedger
 
 
@@ -151,6 +158,15 @@ def get_destination_choice(
 
 
 def get_daily_settlement_service():
+    if DailySettlementService is None:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "status": "DISABLED",
+                "reason": "Finance settlement service is unavailable",
+            },
+        )
+
     return DailySettlementService(
         connection_factory=connect_db,
         ledger=ValueLedger(db_path=DB_PATH),
@@ -160,7 +176,7 @@ def get_daily_settlement_service():
 @router.post("/intent")
 def create_previous_day_intent(
     user=Depends(get_current_user),
-    service: DailySettlementService = Depends(get_daily_settlement_service),
+    service=Depends(get_daily_settlement_service),
 ):
     user_id = authenticated_user_id(user)
 
