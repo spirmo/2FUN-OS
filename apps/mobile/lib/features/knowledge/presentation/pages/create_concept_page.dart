@@ -132,7 +132,7 @@ class _CreateConceptPageState extends State<CreateConceptPage> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            "Concept submitted: ${result["concept_code"]}",
+            "Concept submitted for approval. Request ID: ${result["approval_id"]}",
           ),
         ),
       );

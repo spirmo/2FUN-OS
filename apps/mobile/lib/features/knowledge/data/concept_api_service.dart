@@ -86,10 +86,13 @@ class ConceptApiService {
       );
     }
 
-    if (result['concept_id'] == null ||
-        result['concept_code'] == null) {
+    final approvalId = int.tryParse(
+      result['approval_id']?.toString() ?? '',
+    );
+
+    if (approvalId == null || approvalId <= 0) {
       throw const ConceptApiException(
-        'پاسخ موفق سرور فاقد شناسه معتبر Concept است.',
+        'پاسخ موفق سرور فاقد شناسه معتبر درخواست تأیید است.',
       );
     }
 
