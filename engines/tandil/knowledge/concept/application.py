@@ -27,7 +27,11 @@ from platform_core.runtime.runtime_context import get_event_bus
 
 from .models import Concept
 from .validation import ConceptValidationEngine
-from .completeness import refresh_completeness
+from .completeness import (
+    refresh_completeness,
+    is_item_completed,
+)
+from .contract import MANDATORY_ITEMS, OPTIONAL_ITEMS
 from .lifecycle import (
     submit_for_review as lifecycle_submit_for_review,
     approve as lifecycle_approve,
@@ -107,10 +111,6 @@ class ConceptApplication:
         # --------------------------------------------------
         # Completion Queue sync
         # --------------------------------------------------
-        if completeness >= 36:
-            self.completion_repository.mark_completed(
-                concept.system.database_id
-            )
 
         validation = self.validator.validate(concept)
 
@@ -374,6 +374,23 @@ class ConceptApplication:
             }
 
         # --------------------------------------------------
+        # Register approved Concept for user completion
+        # --------------------------------------------------
+        completion_result = self.completion_repository.add(
+            concept_id=concept_id,
+            concept_code=concept.concept_code,
+            completeness=concept.completeness,
+        )
+
+        if completion_result.get("status") != "NEED_COMPLETION":
+            return {
+                "success": False,
+                "reason": "CONCEPT_COMPLETION_QUEUE_REGISTRATION_FAILED",
+                "concept_id": concept_id,
+                "completion_queue": completion_result,
+            }
+
+        # --------------------------------------------------
         # History
         # --------------------------------------------------
         self.history.record_approval(
@@ -587,9 +604,153 @@ class ConceptApplication:
             "event": event_result,
         }
 
+    def _all_items_reviewed_approved(self, concept: Concept) -> bool:
+        """Return True only when all 36 contract items are populated and approved."""
+        concept_id = concept.system.database_id
+        if concept_id is None:
+            return False
+
+        approval_id = self.repository.get_approval_id_for_concept(
+            concept_id
+        )
+        if approval_id is None:
+            return False
+
+        expected_keys = set(MANDATORY_ITEMS) | set(OPTIONAL_ITEMS)
+        if len(expected_keys) != 36:
+            return False
+
+        populated_keys = {
+            key
+            for key in expected_keys
+            if is_item_completed(concept, key)
+        }
+        if populated_keys != expected_keys:
+            return False
+
+        reviews = self.repository.get_latest_item_reviews(approval_id)
+        approved_keys = {
+            review["item_key"]
+            for review in reviews
+            if review["status"] == "APPROVED"
+        }
+
+        return expected_keys.issubset(approved_keys)
+
     # ======================================================
     # ITEM COMPLETION
     # ======================================================
+
+    def submit_completion_round(
+        self,
+        concept,
+        *,
+        user_id,
+        creator_user_code=None,
+        source_mobile_id=None,
+        item_updates=None,
+    ):
+        concept_id = concept.system.database_id
+        concept_code = concept.concept_code
+
+        if not concept_id or not concept_code:
+            return {"success": False, "reason": "CONCEPT_IDENTITY_REQUIRED"}
+
+        if concept.status != "PUBLISHED":
+            return {"success": False, "reason": "CONCEPT_NOT_PUBLISHED"}
+
+        if not isinstance(item_updates, dict) or not item_updates:
+            return {"success": False, "reason": "COMPLETION_ROUND_ITEMS_REQUIRED"}
+
+        normalized_updates = {}
+
+        for key, value in item_updates.items():
+            if not isinstance(key, str) or not concept.has_valid_item_key(key):
+                return {
+                    "success": False,
+                    "reason": "INVALID_CONCEPT_ITEM_KEY",
+                    "item_key": str(key),
+                }
+
+            item = concept.items.get(key)
+            if item is None or getattr(item, "is_system", False):
+                return {
+                    "success": False,
+                    "reason": "INVALID_CONCEPT_ITEM",
+                    "item_key": key,
+                }
+
+            if value is None or not str(value).strip():
+                return {
+                    "success": False,
+                    "reason": "EMPTY_CONCEPT_ITEM_VALUE",
+                    "item_key": key,
+                }
+
+            current_value = getattr(item, "value", None)
+            current_status = str(getattr(item, "status", "")).upper()
+
+            if current_value is not None and str(current_value).strip() and current_status != "REJECTED":
+                return {
+                    "success": False,
+                    "reason": "CONCEPT_ITEM_ALREADY_COMPLETED",
+                    "item_key": key,
+                }
+
+            normalized_updates[key] = value
+            item.value = value
+            item.status = "PENDING"
+
+        self.refresh(concept)
+
+        payload = {
+            "concept_code": concept_code,
+            "concept_id": concept_id,
+            "concept_version": str(concept.system.version),
+            "submission_type": "COMPLETION_ROUND",
+            "completeness": concept.completeness,
+            "status": concept.status,
+            "submitted_by": str(user_id),
+            "items": normalized_updates,
+        }
+
+        persisted = self.repository.persist_completion_round(
+            concept_id=concept_id,
+            concept_code=concept_code,
+            version=str(concept.system.version),
+            creator_user_code=creator_user_code or user_id,
+            source_mobile_id=source_mobile_id,
+            payload=payload,
+            completeness=concept.completeness,
+        )
+
+        approval_id = persisted["approval_id"]
+        round_id = persisted["round_id"]
+
+        event_bus = get_event_bus()
+        event_result = event_bus.emit(
+            "KNOWLEDGE",
+            "CONCEPT_COMPLETION_ROUND_SUBMITTED",
+            "concept",
+            {
+                "user_id": str(user_id),
+                "concept_id": concept_id,
+                "concept_code": concept_code,
+                "version": str(concept.system.version),
+                "completeness": concept.completeness,
+                "approval_id": approval_id,
+                "round_id": round_id,
+                "submission_type": "COMPLETION_ROUND",
+            },
+        )
+
+        return {
+            "success": True,
+            "approval_id": approval_id,
+            "round_id": round_id,
+            "concept_code": concept_code,
+            "completeness": concept.completeness,
+        }
 
     def complete_item(
         self,
@@ -632,7 +793,7 @@ class ConceptApplication:
                 "item_key": item_key,
             }
 
-        if item.value is not None:
+        if item.value is not None and item.status != "REJECTED":
             return {
                 "success": False,
                 "reason": "ITEM_ALREADY_COMPLETED",
@@ -648,7 +809,7 @@ class ConceptApplication:
         item.value = value
         item.completed_by = str(user_id)
         item.completed_at = timestamp
-        item.status = "APPROVED"
+        item.status = "PENDING"
 
         # --------------------------------------------------
         # Canonical completeness = completed item count
@@ -669,10 +830,6 @@ class ConceptApplication:
         # --------------------------------------------------
         # Completion Queue
         # --------------------------------------------------
-        if completeness >= 36:
-            self.completion_repository.mark_completed(
-                concept.system.database_id
-            )
 
         # --------------------------------------------------
         # History

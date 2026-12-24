@@ -41,6 +41,8 @@ class _ConceptDetailPageState
 
 
   List<Map<String,dynamic>> items = [];
+  final Map<String, String> _completionUpdates = {};
+  bool _isSubmittingCompletionRound = false;
 
 
   String currentLanguage = 'fa';
@@ -198,6 +200,93 @@ class _ConceptDetailPageState
 
 
 
+
+  Future<void> _editCompletionItem(
+      String itemKey, String currentValue) async {
+    final controller = TextEditingController(text: currentValue);
+    final value = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text('ویرایش آیتم: $itemKey'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          minLines: 2,
+          maxLines: 6,
+          decoration: const InputDecoration(
+            hintText: 'مقدار آیتم را وارد کنید',
+            border: OutlineInputBorder(),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('انصراف'),
+          ),
+          ElevatedButton(
+            onPressed: () =>
+                Navigator.pop(dialogContext, controller.text.trim()),
+            child: const Text('ثبت تغییر'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+
+    if (value == null || value.trim().isEmpty || !mounted) return;
+    setState(() => _completionUpdates[itemKey] = value.trim());
+  }
+
+  Future<void> _submitCompletionRound() async {
+    if (_completionUpdates.isEmpty || _isSubmittingCompletionRound) return;
+
+    final status =
+        (concept?['status'] ?? system?['status'] ?? '').toString();
+    if (status != 'PUBLISHED') {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('ارسال نوبت فقط برای Concept منتشرشده مجاز است.'),
+        ),
+      );
+      return;
+    }
+
+    setState(() => _isSubmittingCompletionRound = true);
+    try {
+      final result = await ConceptApiService().submitCompletionRound(
+        conceptCode: widget.conceptCode,
+        version: (system?['version'] ?? '1.0').toString(),
+        items: Map<String, String>.from(_completionUpdates),
+      );
+
+      if (!mounted) return;
+      setState(() => _completionUpdates.clear());
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'نوبت ثبت شد: ${result['round_id']} '
+            '| درخواست تأیید: ${result['approval_id']}',
+          ),
+        ),
+      );
+      await _loadConcept();
+    } on ConceptApiException catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(error.message)),
+      );
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('خطای پیش‌بینی‌نشده هنگام ارسال نوبت.')),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _isSubmittingCompletionRound = false);
+      }
+    }
+  }
+
   String _conceptName(){
 
 
@@ -247,10 +336,8 @@ class _ConceptDetailPageState
   ){
 
 
-    final value =
-        item['item_value']
-        ?.toString()
-        .trim();
+    final serverValue = item['item_value']?.toString().trim();
+                    final value = _completionUpdates[key] ?? serverValue;
 
 
 
@@ -699,18 +786,9 @@ class _ConceptDetailPageState
 
 
 
-                        onTap:
-                            (){
-
-
-                          if(!completed){
-
-                            // مسیر ادیت آیتم بعداً متصل می‌شود
-
-                          }
-
-
-                        },
+                        onTap: !completed
+                            ? () => _editCompletionItem(key, value ?? '')
+                            : null,
 
 
 
@@ -824,6 +902,31 @@ class _ConceptDetailPageState
 
                 ),
 
+
+
+                if (_completionUpdates.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  SizedBox(
+                    width: double.infinity,
+                    child: ElevatedButton.icon(
+                      onPressed: _isSubmittingCompletionRound
+                          ? null
+                          : _submitCompletionRound,
+                      icon: _isSubmittingCompletionRound
+                          ? const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.send),
+                      label: Text(
+                        _isSubmittingCompletionRound
+                            ? 'در حال ارسال...'
+                            : 'ارسال نوبت تکمیل (${_completionUpdates.length} آیتم)',
+                      ),
+                    ),
+                  ),
+                ],
 
               ],
 

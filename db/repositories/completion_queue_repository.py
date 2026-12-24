@@ -24,10 +24,13 @@ class CompletionQueueRepository:
         concept_code: str,
         completeness: int,
     ):
+        """Create one completion-queue record without resetting existing state."""
+        now = self._now()
+
         with SessionLocal() as db:
             db.execute(
                 text("""
-                    INSERT OR REPLACE INTO concept_completion_queue
+                    INSERT INTO concept_completion_queue
                     (
                         concept_id,
                         concept_code,
@@ -47,20 +50,30 @@ class CompletionQueueRepository:
                         :created_at,
                         :updated_at
                     )
+                    ON CONFLICT(concept_id) DO NOTHING
                 """),
                 {
                     "concept_id": concept_id,
                     "concept_code": concept_code,
                     "completeness": completeness,
-                    "created_at": self._now(),
-                    "updated_at": self._now(),
+                    "created_at": now,
+                    "updated_at": now,
                 },
             )
+
+            row = db.execute(
+                text("""
+                    SELECT status
+                    FROM concept_completion_queue
+                    WHERE concept_id = :concept_id
+                """),
+                {"concept_id": concept_id},
+            ).mappings().first()
 
             db.commit()
 
             return {
-                "status": "QUEUED",
+                "status": row["status"] if row else "NOT_FOUND",
                 "concept_id": concept_id,
                 "concept_code": concept_code,
             }

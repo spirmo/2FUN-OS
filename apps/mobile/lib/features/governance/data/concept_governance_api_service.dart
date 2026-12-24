@@ -37,7 +37,7 @@ class ConceptGovernanceApiService {
         'Content-Type': 'application/json',
       },
       body: jsonEncode({
-        'approved_by': 'validator_test',
+
       }),
     );
 
@@ -58,7 +58,7 @@ class ConceptGovernanceApiService {
         'Content-Type': 'application/json',
       },
       body: jsonEncode({
-        'rejected_by': 'validator_test',
+
         'rejection_reason': rejectionReason,
       }),
       );

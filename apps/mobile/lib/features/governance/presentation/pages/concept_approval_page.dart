@@ -1,5 +1,6 @@
 import 'dart:convert';
 import '../../data/concept_governance_api_service.dart';
+import 'concept_review_page.dart';
 import 'package:flutter/material.dart';
 
 import '../../../../core/database/database_service.dart';
@@ -143,7 +144,31 @@ class _ConceptApprovalPageState
         return Icons.schedule;
     }
   }
-    Future<void> _approveConcept(
+
+  Future<void> _openConceptReview(
+    Map<String, dynamic> concept,
+  ) async {
+    final approvalId = int.tryParse(
+      (concept["id"] ?? "").toString(),
+    );
+
+    if (approvalId == null) {
+      _showMessage("Invalid approval request ID");
+      return;
+    }
+
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => ConceptReviewPage(
+          approvalId: approvalId,
+          submission: Map<String, dynamic>.from(concept),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _approveConcept(
   Map<String, dynamic> concept,
 ) async {
 
@@ -313,148 +338,60 @@ class _ConceptApprovalPageState
       ),
     );
   }
-  
-    Widget _conceptCard(
-    Map<String, dynamic> concept,
-  ) {
-    final status =
-        (concept["status"] ?? "PENDING")
-            .toString();
 
-    final system =
-        concept["system"]
-            as Map<String, dynamic>?;
 
-    final completeness =
-        (system?["completeness"] ?? 0)
-            .toString();
+  Widget _conceptCard(Map<String, dynamic> concept) {
+    final status = (concept["status"] ?? "PENDING").toString();
+    final system = concept["system"] as Map<String, dynamic>?;
+    final completeness = (system?["completeness"] ?? 0).toString();
 
     return Card(
       color: const Color(0xFF1B1B1B),
       child: Padding(
         padding: const EdgeInsets.all(12),
         child: Column(
-          crossAxisAlignment:
-              CrossAxisAlignment.start,
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-
             Row(
               children: [
-
-                Icon(
-                  statusIcon(status),
-                  color:
-                      statusColor(status),
-                ),
-
+                Icon(statusIcon(status), color: statusColor(status)),
                 const SizedBox(width: 8),
-
                 Expanded(
                   child: Text(
                     conceptName(concept),
-                    style:
-                        TextStyle(
-                      color:
-                          statusColor(status),
+                    style: TextStyle(
+                      color: statusColor(status),
                       fontSize: 18,
-                      fontWeight:
-                          FontWeight.bold,
+                      fontWeight: FontWeight.bold,
                     ),
                   ),
                 ),
-
                 Text(
                   "$completeness%",
-                  style:
-                      const TextStyle(
-                    color:
-                        Colors.amber,
-                    fontWeight:
-                        FontWeight.bold,
+                  style: const TextStyle(
+                    color: Colors.amber,
+                    fontWeight: FontWeight.bold,
                   ),
                 ),
-
               ],
             ),
-
             const SizedBox(height: 10),
-
-            _infoText(
-              "Definition",
-              concept["definition"],
-            ),
-
-            _infoText(
-              "Source",
-              concept["source"],
-            ),
-
-            _infoText(
-              "Evidence",
-              concept["evidence"],
-            ),
-
-            _infoText(
-              "Category",
-              concept["category"],
-            ),
-
-            _infoText(
-              "Canonical",
-              concept["canonical_meaning"],
-            ),
-
+            _infoText("Concept Code", concept["concept_code"]),
+            _infoText("Version", concept["version"]),
+            _infoText("Definition", concept["definition"]),
+            _infoText("Source", concept["source"]),
+            _infoText("Evidence", concept["evidence"]),
+            _infoText("Category", concept["category"]),
+            _infoText("Canonical", concept["canonical_meaning"]),
             const SizedBox(height: 12),
-
-            Row(
-              children: [
-
-                Expanded(
-                  child:
-                      ElevatedButton(
-                    onPressed:
-                        status ==
-                                "PENDING"
-                            ? () async {
-                                await _approveConcept(
-                                  concept,
-                                );
-                              }
-                            : null,
-                    child:
-                        Text(
-                      status ==
-                              "APPROVED"
-                          ? "Approved"
-                          : "Approve",
-                    ),
-                  ),
-                ),
-
-                const SizedBox(width: 12),
-
-                Expanded(
-                  child:
-                      ElevatedButton(
-                    onPressed:
-                        status ==
-                                "PENDING"
-                            ? () async {
-                                await _rejectConcept(
-                                  concept,
-                                );
-                              }
-                            : null,
-                    child:
-                        const Text(
-                      "Reject",
-                    ),
-                  ),
-                ),
-
-              ],
+            SizedBox(
+              width: double.infinity,
+              child: ElevatedButton.icon(
+                onPressed: () => _openConceptReview(concept),
+                icon: const Icon(Icons.visibility),
+                label: const Text("Review all submitted items"),
+              ),
             ),
-
           ],
         ),
       ),

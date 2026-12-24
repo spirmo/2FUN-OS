@@ -110,11 +110,13 @@ def can_submit_for_review(concept) -> bool:
 
 def can_publish(concept) -> bool:
     """
-    A Concept can be published only when all 36 visible
-    items are complete.
+    A Concept can enter the Knowledge Engine after all 11
+    mandatory items are complete and initial governance approval
+    has been granted. Optional item completion is not a publication
+    prerequisite.
     """
 
-    return completeness_is_complete(concept)
+    return has_all_mandatory_items(concept)
 
 
 # ==========================================================

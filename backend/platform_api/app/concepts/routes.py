@@ -3,7 +3,8 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends, HTTPException
+from ..auth.dependencies import get_current_user
 from engines.tandil.knowledge.concept.models import Concept, ConceptItem
 from engines.tandil.knowledge.concept.application import ConceptApplication
 from db.repositories.concept_version_repository import ConceptVersionRepository
@@ -97,6 +98,90 @@ async def get_concepts():
             "type": type(e).__name__,
         }
 
+@router.post("/{concept_code}/completion-rounds/submit")
+async def submit_completion_round(
+    concept_code: str,
+    payload: dict,
+    current_user=Depends(get_current_user),
+):
+    try:
+        repository = ConceptVersionRepository()
+
+        version = str(payload.get("version") or "").strip()
+        if not version:
+            raise HTTPException(
+                status_code=400,
+                detail={"reason": "CONCEPT_VERSION_REQUIRED"},
+            )
+
+        concept = repository.load_concept(
+            concept_code=concept_code,
+            version=version,
+        )
+        if concept is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"reason": "CONCEPT_NOT_FOUND"},
+            )
+
+        if concept.system.status != "PUBLISHED":
+            raise HTTPException(
+                status_code=409,
+                detail={"reason": "CONCEPT_NOT_PUBLISHED"},
+            )
+
+        creator = str(concept.system.creator or "").strip()
+        if isinstance(current_user, dict):
+            user_values = (
+                current_user.get("user_code"),
+                current_user.get("creator_user_code"),
+                current_user.get("id"),
+                current_user.get("user_id"),
+            )
+        else:
+            user_values = (
+                getattr(current_user, "user_code", None),
+                getattr(current_user, "creator_user_code", None),
+                getattr(current_user, "id", None),
+                getattr(current_user, "user_id", None),
+            )
+
+        user_id = next(
+            (str(value).strip() for value in user_values if value is not None and str(value).strip()),
+            "",
+        )
+
+        if not creator or not user_id or user_id != creator:
+            raise HTTPException(
+                status_code=403,
+                detail={"reason": "CONCEPT_OWNER_REQUIRED"},
+            )
+
+        result = application.submit_completion_round(
+            concept,
+            user_id=user_id,
+            creator_user_code=creator,
+            source_mobile_id=payload.get("source_mobile_id"),
+            item_updates=payload.get("items"),
+        )
+
+        if not result.get("success"):
+            raise HTTPException(status_code=409, detail=result)
+
+        return result
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error("CONCEPT COMPLETION ROUND SUBMIT FAILED")
+        logger.error(str(e))
+        logger.error(traceback.format_exc())
+        raise HTTPException(
+            status_code=500,
+            detail={"reason": "COMPLETION_ROUND_SUBMIT_FAILED"},
+        )
+
+
 @router.get("/{concept_code}")
 async def get_concept(concept_code: str, version: str = "1.0"):
     try:
@@ -142,90 +227,28 @@ async def get_concept(concept_code: str, version: str = "1.0"):
 
 
 @router.post("/{queue_id}/reject")
-async def reject_concept(queue_id: int, payload: dict):
-    rejected_by = str(payload.get("rejected_by") or "").strip()
-    rejection_reason = str(
-        payload.get("rejection_reason") or ""
-    ).strip()
-
-    if not rejected_by:
-        return {
-            "success": False,
-            "reason": "REJECTED_BY_REQUIRED",
+async def reject_concept(
+    queue_id: int,
+    current_user=Depends(get_current_user),
+):
+    raise HTTPException(
+        status_code=403,
+        detail={
+            "reason": "REVIEWER_AUTHORITY_DISABLED",
             "approval_id": queue_id,
-        }
-
-    if not rejection_reason:
-        return {
-            "success": False,
-            "reason": "REJECTION_REASON_REQUIRED",
-            "approval_id": queue_id,
-        }
-
-    submission = application.repository.get_approval_submission(
-        queue_id
-    )
-
-    if not submission:
-        return {
-            "success": False,
-            "reason": "APPROVAL_SUBMISSION_NOT_FOUND",
-            "approval_id": queue_id,
-        }
-
-    if submission["status"] != "SUBMITTED":
-        return {
-            "success": False,
-            "reason": "APPROVAL_SUBMISSION_ALREADY_REVIEWED",
-            "status": submission["status"],
-            "approval_id": queue_id,
-        }
-
-    import json
-
-    payload_data = json.loads(submission["payload"])
-
-    concept = Concept()
-
-    for key, value in payload_data.get("items", {}).items():
-        if concept.has_valid_item_key(key):
-            concept.set_item(
-                ConceptItem(
-                    item_key=key,
-                    value=value,
-                )
-            )
-
-    concept.system.version = submission["version"]
-    concept.system.status = payload_data.get(
-        "status",
-        "PENDING_REVIEW",
-    )
-    concept.system.completeness = payload_data.get(
-        "completeness",
-        0,
-    )
-
-    return application.reject_submission(
-        concept,
-        approval_id=queue_id,
-        rejected_by=rejected_by,
-        rejection_reason=rejection_reason,
+        },
     )
 
 
 @router.post("/{queue_id}/approve")
-async def approve_concept(queue_id: int, payload: dict):
-    approved_by = str(payload.get("approved_by") or "").strip()
-
-    if not approved_by:
-        return {
-            "success": False,
-            "reason": "APPROVED_BY_REQUIRED",
+async def approve_concept(
+    queue_id: int,
+    current_user=Depends(get_current_user),
+):
+    raise HTTPException(
+        status_code=403,
+        detail={
+            "reason": "REVIEWER_AUTHORITY_DISABLED",
             "approval_id": queue_id,
-        }
-
-    return application.approve_submission(
-        approval_id=queue_id,
-        approved_by=approved_by,
+        },
     )
