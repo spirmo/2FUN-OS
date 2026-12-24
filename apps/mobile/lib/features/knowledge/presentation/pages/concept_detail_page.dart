@@ -333,6 +333,7 @@ class _ConceptDetailPageState
 
   String _itemStatus(
       Map<String,dynamic> item,
+      String key,
   ){
 
 
@@ -770,7 +771,7 @@ class _ConceptDetailPageState
 
 
                     final itemStatus =
-                        _itemStatus(item);
+                        _itemStatus(item, key);
 
 
 
