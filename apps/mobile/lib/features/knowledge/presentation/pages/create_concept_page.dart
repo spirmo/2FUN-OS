@@ -115,11 +115,40 @@ class _CreateConceptPageState extends State<CreateConceptPage> {
     });
 
     try {
+      const itemKeyAliases = {
+        "title_en": "english_title",
+        "title_ar": "arabic_title",
+        "other_languages": "other_language_titles",
+        "features": "attributes",
+        "feature_value": "attribute_values",
+        "questions": "related_questions",
+        "future_development": "future_development_suggestions",
+      };
+
+      final canonicalItems = <String, String>{};
+
+      for (final entry in items.entries) {
+        final key = itemKeyAliases[entry.key] ?? entry.key;
+
+        if (canonicalItems.containsKey(key)) {
+          throw StateError("Duplicate canonical Concept item: $key");
+        }
+
+        canonicalItems[key] = entry.value;
+      }
+
+      if (canonicalItems.length != 36) {
+        throw StateError(
+          "Concept contract requires 36 visible items; "
+          "found ${canonicalItems.length}",
+        );
+      }
+
       final payload = {
         "creator_user_code": "mobile_user",
-        "title": items["persian_title"],
-        "domain": items["domain"],
-        "items": items,
+        "title": canonicalItems["persian_title"],
+        "domain": canonicalItems["domain"],
+        "items": canonicalItems,
         "source_mobile_id": "mobile_app",
       };
 
