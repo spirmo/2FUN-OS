@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "project": "2FUN",
-  "active_mission_id": 2,
+  "active_mission_id": 5,
   "missions": [
     {
       "id": 1,
@@ -240,7 +240,7 @@
     {
       "id": 2,
       "title": "Build, Validate and Launch the 2FUN Blockchain Network",
-      "status": "ACTIVE",
+      "status": "PAUSED",
       "approval": "APPROVED",
       "depends_on": [
         1
@@ -417,6 +417,136 @@
             "Public documentation and developer tools are prepared.",
             "Public release receives its separate approval.",
             "Public network release is distinguished from exchange liquidity or market listing."
+          ],
+          "status": "PENDING"
+        }
+      ],
+      "technical_stage_plan": {
+        "status": "PENDING_APPROVAL",
+        "stages": []
+      },
+      "closure_approval_required": true,
+      "existing_work_first_policy": "ENABLED",
+      "paused_snapshot": {
+        "version": 1,
+        "active_mission": {
+          "id": 2,
+          "title": "Build, Validate and Launch the 2FUN Blockchain Network",
+          "status": "ACTIVE",
+          "current_stage": "M2-01",
+          "closure_approved": false
+        },
+        "next_action": {
+          "id": "M2-01",
+          "description": "Blockchain Requirements & Decisions",
+          "status": "IN_PROGRESS"
+        }
+      }
+    },
+    {
+      "id": 5,
+      "title": "Design, Integrate and Implement the Central Identity and Authentication System for 2FUN",
+      "status": "ACTIVE",
+      "approval": "APPROVED",
+      "depends_on": [
+        1
+      ],
+      "scope": {
+        "in_scope": [
+          "Audit and map all existing identity, user registration and authentication components before integration.",
+          "Establish 2FUN-OS as the sole central identity and authentication authority for the ecosystem.",
+          "Maintain one central identity and authentication authority across all gateways. Each Person may have one primary official account and up to seven independent unofficial accounts, for a maximum of eight accounts. All accounts must use the central identity and authentication authority across every gateway.",
+          "Implement and integrate the official 17-digit ASCII User ID format with geographic prefixes and personal codes.",
+          "Preserve the approved governance reservation of personal codes 00000001 through 00000100 and ordinary allocation from 00000101.",
+          "Implement central credential verification, secure password storage, sessions, tokens, expiry, rotation, revocation and account recovery.",
+          "Integrate mobile apps, websites, Telegram and other gateways with central authentication.",
+          "Keep Telegram and other gateways as interfaces only, with no independent accounts, password stores or token issuers.",
+          "Implement security controls, audit records, automated tests and deployment-readiness verification.",
+          "Reuse existing approved work and introduce new paths where needed without weakening existing guarantees."
+        ],
+        "out_of_scope": [
+          "Changing or reopening CLOSED remediation items AD001 through AD014.",
+          "Changing Founder files or other protected closed files.",
+          "Changing existing identity generators or legacy paths before dependency and compatibility review and explicit scope approval.",
+          "Creating independent authentication or account systems in Telegram bots, apps or other gateways.",
+          "Running the known unsafe add_structured_user_id.py migration.",
+          "Destructive user-data migrations or unapproved production cutover.",
+          "Approving or activating this mission automatically."
+        ]
+      },
+      "stages": [
+        {
+          "id": "CI-01",
+          "title": "Existing Identity and Authentication Work Inventory",
+          "acceptance": [
+            "Existing identity, registration, authentication, database, API and gateway components are inventoried.",
+            "Dependencies, data ownership, duplicate systems and migration risks are documented.",
+            "No protected or closed implementation is modified during the audit."
+          ],
+          "status": "COMPLETED"
+        },
+        {
+          "id": "CI-02",
+          "title": "Central Identity Architecture and Data Mapping",
+          "acceptance": [
+            "Approved central identity decisions are mapped to the existing data model.",
+            "The 17-digit ID structure, uniqueness and reserved personal-code ranges are validated.",
+            "Founder bootstrap and unresolved governance identity lifecycle decisions are explicitly handled without assumptions.",
+            "A safe, backward-compatible migration and integration plan is documented."
+          ],
+          "status": "ACTIVE"
+        },
+        {
+          "id": "CI-03",
+          "title": "Central Identity Core Integration",
+          "acceptance": [
+            "A single authoritative identity and account mapping exists in 2FUN-OS.",
+            "Approved ID allocation and registration components are integrated without parallel allocators.",
+            "Uniqueness, concurrency, rollback and compatibility tests pass."
+          ],
+          "status": "PENDING"
+        },
+        {
+          "id": "CI-04",
+          "title": "Central Authentication and Account Security",
+          "acceptance": [
+            "Central credential verification and secure password hashing are implemented.",
+            "Session and token lifecycle, revocation, recovery and account status controls are implemented.",
+            "Rate limiting, generic authentication errors and audit logging are tested.",
+            "No fixed or embedded production credentials are introduced."
+          ],
+          "status": "PENDING"
+        },
+        {
+          "id": "CI-05",
+          "title": "Gateway Authentication Integration",
+          "acceptance": [
+            "Approved apps, websites and bots authenticate through the central 2FUN-OS authority.",
+            "Telegram identity is treated only as an external linked identifier.",
+            "No gateway stores or issues independent central credentials or authentication tokens.",
+            "Gateway integration tests pass."
+          ],
+          "status": "PENDING"
+        },
+        {
+          "id": "CI-06",
+          "title": "Security, Regression and Compatibility Verification",
+          "acceptance": [
+            "Authentication, authorization, account lifecycle and integration security tests pass.",
+            "Existing closed guarantees and protected files remain unchanged.",
+            "No unapproved legacy migration or destructive data change is required.",
+            "Security and regression findings are documented."
+          ],
+          "status": "PENDING"
+        },
+        {
+          "id": "CI-07",
+          "title": "Deployment Readiness and Controlled Rollout",
+          "acceptance": [
+            "Deployment configuration and operational recovery procedures are documented.",
+            "Migration and rollback procedures are verified in a safe environment.",
+            "Production rollout requires a separate explicit approval.",
+            "Final mission closure requires formal acceptance."
           ],
           "status": "PENDING"
         }

@@ -2,15 +2,15 @@
   "schema_version": 1,
   "project": "2FUN",
   "active_mission": {
-    "id": 2,
-    "title": "Build, Validate and Launch the 2FUN Blockchain Network",
+    "id": 5,
+    "title": "Design, Integrate and Implement the Central Identity and Authentication System for 2FUN",
     "status": "ACTIVE",
-    "current_stage": "M2-01",
+    "current_stage": "CI-02",
     "closure_approved": false
   },
   "next_action": {
-    "id": "M2-01",
-    "description": "Blockchain Requirements & Decisions",
+    "id": "CI-02",
+    "description": "Central Identity Architecture and Data Mapping",
     "status": "IN_PROGRESS"
   },
   "rules": {
